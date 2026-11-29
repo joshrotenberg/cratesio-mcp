@@ -614,6 +614,11 @@ mod tests {
     }
 
     fn test_state(base_url: &str) -> Arc<AppState> {
+        test_state_with_budget(base_url, Duration::from_secs(30))
+    }
+
+    /// Same state, with an explicit wall-clock budget for the walk.
+    fn test_state_with_budget(base_url: &str, tool_budget: Duration) -> Arc<AppState> {
         Arc::new(AppState {
             client: CratesIoClient::with_base_url(
                 "test",
@@ -627,7 +632,7 @@ mod tests {
             osv_client: OsvClient::new("test", Duration::from_secs(30)).unwrap(),
             docs_cache: DocsCache::new(10, Duration::from_secs(3600)),
             deps_cache: DepsCache::new(10, Duration::from_secs(900)),
-            tool_budget: Duration::from_secs(30),
+            tool_budget,
         })
     }
 
@@ -1204,6 +1209,272 @@ mod tests {
         assert_eq!(
             per_crate_calls, 0,
             "no dependency should be resolved with its own get_crate call"
+        );
+    }
+    /// A budget already spent must still return the root and its dependency
+    /// list, marked truncated, rather than walking on past the request timeout.
+    #[tokio::test]
+    async fn dependency_tree_truncates_before_the_first_level_on_a_spent_budget() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "crate": {
+                    "name": "my-crate",
+                    "max_version": "1.0.0",
+                    "description": "Test crate",
+                    "downloads": 100,
+                    "created_at": "2026-01-01T00:00:00.000000Z",
+                    "updated_at": "2026-01-01T00:00:00.000000Z"
+                },
+                "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2026-01-01T00:00:00.000000Z", "downloads": 100}]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate/1.0.0/dependencies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dependencies": [
+                    {"crate_id": "dep-a", "req": "^2.0", "kind": "normal", "optional": false, "version_id": 1}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        mount_batch_versions(&server, &[("dep-a", "2.0.0")]).await;
+
+        let state = test_state_with_budget(&server.uri(), Duration::ZERO);
+        let tool = super::build(state);
+        let result = tool.call(serde_json::json!({"name": "my-crate"})).await;
+
+        assert!(!result.is_error, "a spent budget must not be an error");
+
+        let text = result.all_text();
+        assert!(
+            text.contains("Dependency Tree: my-crate v1.0.0"),
+            "root must still be rendered:\n{text}"
+        );
+        assert!(
+            text.contains("dep-a"),
+            "the root's declared deps must still be listed:\n{text}"
+        );
+        assert!(
+            text.contains("time budget"),
+            "expected the time-budget note:\n{text}"
+        );
+
+        let structured = result.structured_content.expect("structured output");
+        assert_eq!(structured["truncated"], true);
+        assert_eq!(structured["truncated_reason"], "time_budget");
+
+        // Nothing beyond the root was fetched.
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected only the root's two calls, got {:?}",
+            requests.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+        );
+    }
+
+    /// A budget that runs out *during* a level stops the per-crate dependency
+    /// calls, not just the level entry.
+    #[tokio::test]
+    async fn dependency_tree_truncates_mid_level_on_the_time_budget() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "crate": {
+                    "name": "my-crate",
+                    "max_version": "1.0.0",
+                    "description": "Test crate",
+                    "downloads": 100,
+                    "created_at": "2026-01-01T00:00:00.000000Z",
+                    "updated_at": "2026-01-01T00:00:00.000000Z"
+                },
+                "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2026-01-01T00:00:00.000000Z", "downloads": 100}]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate/1.0.0/dependencies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dependencies": [
+                    {"crate_id": "dep-a", "req": "^1", "kind": "normal", "optional": false, "version_id": 1}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        // The batch lookup itself overruns the budget, so the walk must stop
+        // before spending a dependencies call on dep-a.
+        Mock::given(method("GET"))
+            .and(path("/crates"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "crates": [{
+                            "name": "dep-a",
+                            "max_version": "1.0.0",
+                            "description": "Dep A",
+                            "downloads": 0,
+                            "created_at": "2026-01-01T00:00:00.000000Z",
+                            "updated_at": "2026-01-01T00:00:00.000000Z"
+                        }],
+                        "meta": {"total": 1}
+                    }))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let state = test_state_with_budget(&server.uri(), Duration::from_millis(50));
+        let tool = super::build(state);
+        let result = tool.call(serde_json::json!({"name": "my-crate"})).await;
+
+        assert!(!result.is_error);
+        let structured = result.structured_content.expect("structured output");
+        assert_eq!(structured["truncated_reason"], "time_budget");
+
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p == "/crates/dep-a/1.0.0/dependencies"),
+            "the overrun must stop the per-crate calls: {paths:?}"
+        );
+    }
+
+    /// A complete tree reports no truncation reason at all.
+    #[tokio::test]
+    async fn dependency_tree_reports_no_reason_when_complete() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/solo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "crate": {
+                    "name": "solo",
+                    "max_version": "1.0.0",
+                    "description": "No deps",
+                    "downloads": 1,
+                    "created_at": "2026-01-01T00:00:00.000000Z",
+                    "updated_at": "2026-01-01T00:00:00.000000Z"
+                },
+                "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2026-01-01T00:00:00.000000Z", "downloads": 1}]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/solo/1.0.0/dependencies"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"dependencies": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let state = test_state(&server.uri());
+        let tool = super::build(state);
+        let result = tool.call(serde_json::json!({"name": "solo"})).await;
+
+        assert!(!result.is_error);
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured output");
+        assert_eq!(structured["truncated"], false);
+        assert!(
+            structured["truncated_reason"].is_null(),
+            "a complete tree has no reason: {}",
+            structured["truncated_reason"]
+        );
+        assert!(!result.all_text().contains("Note: tree truncated"));
+    }
+
+    /// The second identical call must cost nothing: every version and
+    /// dependency list it needs is already cached. This is what turns a
+    /// truncated cold walk into a complete warm one.
+    #[tokio::test]
+    async fn dependency_tree_second_call_makes_no_requests() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "crate": {
+                    "name": "my-crate",
+                    "max_version": "1.0.0",
+                    "description": "Test crate",
+                    "downloads": 100,
+                    "created_at": "2026-01-01T00:00:00.000000Z",
+                    "updated_at": "2026-01-01T00:00:00.000000Z"
+                },
+                "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2026-01-01T00:00:00.000000Z", "downloads": 100}]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate/1.0.0/dependencies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dependencies": [
+                    {"crate_id": "dep-a", "req": "^2.0", "kind": "normal", "optional": false, "version_id": 1}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        mount_batch_versions(&server, &[("dep-a", "2.0.0")]).await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/dep-a/2.0.0/dependencies"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"dependencies": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let state = test_state(&server.uri());
+        let tool = super::build(state);
+
+        let first = tool.call(serde_json::json!({"name": "my-crate"})).await;
+        assert!(!first.is_error);
+        let after_first = server.received_requests().await.unwrap().len();
+        assert!(after_first > 0, "the cold call must actually fetch");
+
+        let second = tool.call(serde_json::json!({"name": "my-crate"})).await;
+        assert!(!second.is_error);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            after_first,
+            "the warm call must make no crates.io requests"
+        );
+
+        // Same tree both times. Only the summary differs, because the warm
+        // call honestly reports that it made no API calls.
+        let tree_of = |text: &str| {
+            text.split("## Summary")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(tree_of(&first.all_text()), tree_of(&second.all_text()));
+        assert_eq!(
+            second.structured_content.expect("structured output")["api_calls"],
+            0,
+            "a fully cached walk reports no API calls"
         );
     }
 }
