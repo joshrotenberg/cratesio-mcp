@@ -169,7 +169,7 @@ args = ["--transport", "stdio"]
 | `get_keywords` | Browse crates.io keywords |
 | `get_keyword` | Details for a specific keyword |
 | `compare_crates` | Compare two or more crates side by side (downloads, versions, dependencies, freshness) |
-| `get_dependency_tree` | Full transitive dependency tree with configurable depth and deduplication markers |
+| `get_dependency_tree` | Full transitive dependency tree with configurable depth and deduplication markers. Returns a partial tree marked `truncated` when the graph is larger than the crate cap or wider than one call's time budget allows |
 | `get_crate_health` | Comprehensive health report (maturity, adoption, maintenance, security, dependency weight) |
 | `get_alternatives` | Find and compare alternative crates based on keywords, downloads, and recent activity |
 | `get_crate_changelog` | Changelog content from a crate's GitHub repository, optionally filtered to a version |
