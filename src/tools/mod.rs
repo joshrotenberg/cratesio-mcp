@@ -59,6 +59,9 @@ mod tests {
                 Duration::from_secs(30),
                 10,
                 Duration::from_secs(3600),
+                10,
+                Duration::from_secs(900),
+                Duration::from_secs(30),
             )
             .expect("AppState construction must not require network access"),
         )

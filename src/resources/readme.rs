@@ -66,6 +66,7 @@ mod tests {
     use crate::client::CratesIoClient;
     use crate::client::docsrs::DocsRsClient;
     use crate::client::osv::OsvClient;
+    use crate::deps_cache::DepsCache;
     use crate::docs::cache::DocsCache;
 
     fn test_state(crates_url: &str) -> Arc<AppState> {
@@ -80,6 +81,8 @@ mod tests {
             docsrs_client: DocsRsClient::new("test", Duration::from_secs(30)).unwrap(),
             osv_client: OsvClient::new("test", Duration::from_secs(30)).unwrap(),
             docs_cache: DocsCache::new(10, Duration::from_secs(3600)),
+            deps_cache: DepsCache::new(10, Duration::from_secs(900)),
+            tool_budget: Duration::from_secs(30),
         })
     }
 
@@ -207,6 +210,8 @@ mod tests {
             docsrs_client: DocsRsClient::new("test", Duration::from_secs(30)).unwrap(),
             osv_client: OsvClient::new("test", Duration::from_secs(30)).unwrap(),
             docs_cache: DocsCache::new(1, Duration::from_secs(1)),
+            deps_cache: DepsCache::new(10, Duration::from_secs(900)),
+            tool_budget: Duration::from_secs(30),
         });
 
         let template = build(state);
@@ -234,6 +239,8 @@ mod tests {
             docsrs_client: DocsRsClient::new("test", Duration::from_secs(30)).unwrap(),
             osv_client: OsvClient::new("test", Duration::from_secs(30)).unwrap(),
             docs_cache: DocsCache::new(1, Duration::from_secs(1)),
+            deps_cache: DepsCache::new(10, Duration::from_secs(900)),
+            tool_budget: Duration::from_secs(30),
         });
 
         let template = build(state);
