@@ -16,6 +16,8 @@ pub mod docs;
 // Disable with `default-features = false, features = ["client"]` to use just
 // the crates.io / docs.rs / OSV client library.
 #[cfg(feature = "mcp")]
+pub mod deps_cache;
+#[cfg(feature = "mcp")]
 pub mod prompts;
 #[cfg(feature = "mcp")]
 pub mod resources;
