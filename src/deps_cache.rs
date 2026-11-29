@@ -1,7 +1,7 @@
 //! In-memory cache for crate version and dependency lookups.
 //!
 //! Exists because of the rate limiter, not because of network latency.
-//! [`crate::client::CratesIoClient::throttle`] holds a mutex across its sleep,
+//! `CratesIoClient::throttle` (private) holds a mutex across its sleep,
 //! so every outbound crates.io call waits the full `--rate-limit-ms` gap behind
 //! the previous one. A walk like `get_dependency_tree` therefore costs about one
 //! second per call no matter how fast crates.io answers, and the only way to

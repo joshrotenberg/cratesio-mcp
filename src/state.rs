@@ -29,7 +29,7 @@ pub struct AppState {
     ///
     /// Tools that walk a graph (`get_dependency_tree`) pay roughly
     /// `--rate-limit-ms` per outbound call, because
-    /// [`CratesIoClient::throttle`] serializes them all. Left unbounded such a
+    /// `CratesIoClient::throttle` serializes them all. Left unbounded such a
     /// walk outlives `--request-timeout-secs` and the caller gets a timeout
     /// instead of a result. Derived from the inbound request timeout so it
     /// tracks however the deployment is configured.
