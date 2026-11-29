@@ -81,8 +81,14 @@ if mode == "hang_once":
     marker.touch()
 if mode == "resist_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    # The child inherits the ignored signal and the timeout process group.
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # The child inherits the ignored signal and the timeout process group, but
+    # NOT this process's stdout/stderr. Those are pipes the test reads with
+    # communicate(), which returns only at EOF on both: a grandchild holding
+    # them open blocks the test for its whole sleep even after the script has
+    # exited, whatever the script did about killing it. Keep the descendant's
+    # stdio off those pipes so the test measures the kill, not pipe lifetime.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     record(child_pid=child.pid)
 if mode in ("hang", "resist_term"):
     time.sleep(60)
