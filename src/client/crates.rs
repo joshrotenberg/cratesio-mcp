@@ -6,7 +6,7 @@ use super::CratesIoClient;
 use super::error::Error;
 use super::query::CratesQuery;
 use super::types::{
-    CrateDownloads, CrateResponse, CrateSettings, CratesPage, FollowingResponse, OkResponse,
+    Crate, CrateDownloads, CrateResponse, CrateSettings, CratesPage, FollowingResponse, OkResponse,
     ReverseDependencies, ReverseDependency, Summary,
 };
 use super::wire::{ReverseDependenciesRaw, UpdateCrateRequest};
@@ -39,6 +39,40 @@ impl CratesIoClient {
     /// Get detailed information about a crate.
     pub async fn get_crate(&self, name: &str) -> Result<CrateResponse, Error> {
         self.get_json(&format!("/crates/{name}")).await
+    }
+
+    /// Maximum crate ids crates.io will return from one `ids[]` lookup.
+    ///
+    /// The `/crates` index caps `per_page` at 100.
+    pub const MAX_IDS_PER_LOOKUP: usize = 100;
+
+    /// Look up several crates by exact name in a single request.
+    ///
+    /// Uses the `ids[]` filter on the crates index, which returns the same
+    /// [`Crate`] summaries as a search but selected by exact name. This is the
+    /// cheap way to resolve many `max_version` values at once: one rate-limited
+    /// call instead of one [`Self::get_crate`] per name.
+    ///
+    /// `per_page` is sent explicitly because the index otherwise defaults to 10
+    /// results and silently paginates the rest away. Names beyond
+    /// [`Self::MAX_IDS_PER_LOOKUP`] are ignored, so callers that may exceed it
+    /// must chunk; [`Self::crates_by_ids`] returns only what the server sent.
+    ///
+    /// Crates that do not exist are simply absent from the result rather than
+    /// producing an error, so the caller must treat a missing name as
+    /// unresolvable.
+    pub async fn crates_by_ids(&self, names: &[String]) -> Result<Vec<Crate>, Error> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capped = &names[..names.len().min(Self::MAX_IDS_PER_LOOKUP)];
+        let mut params: Vec<(String, String)> = Vec::with_capacity(capped.len() + 1);
+        params.push(("per_page".into(), capped.len().to_string()));
+        for name in capped {
+            params.push(("ids[]".into(), name.clone()));
+        }
+        let page: CratesPage = self.get_json_query("/crates", &params).await?;
+        Ok(page.crates)
     }
 
     /// Get download statistics for a crate (last 90 days, all versions).
