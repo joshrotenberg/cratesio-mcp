@@ -9,91 +9,17 @@ if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 }
 
 // `subscriptions/listen` only exists in the final protocol, and that protocol
-// requires an Mcp-Method header: without it `initialize` fails with -32020.
-const FINAL_PROTOCOL = '2026-07-28';
+// requires an Mcp-Method header: without it a request fails with -32020. The
+// transport details and the final-protocol assertion live in lib/ so they can
+// be tested against fixture servers in both directions (#191).
+import {
+  assertFinalProtocol,
+  finalMeta,
+  post as postTo,
+} from './lib/final-protocol.mjs';
 
-const requestHeaders = (method, name) => {
-  const headers = {
-    'content-type': 'application/json',
-    accept: 'application/json, text/event-stream',
-    'mcp-method': method,
-  };
-  // SEP-2243: `tools/call` must name the tool in a header as well as in
-  // params, or the server rejects it with
-  // -32020 "Mcp-Name header is required for tools/call requests".
-  if (name !== undefined) {
-    headers['mcp-name'] = name;
-  }
-  // `initialize` is the negotiation request: it carries the version in params
-  // and must NOT send this header, or the server treats it as an already
-  // negotiated modern request and demands the _meta that only post-negotiation
-  // requests carry.
-  //
-  // Every other request must send it. Without it the server falls back to the
-  // session's negotiated version, which for a fresh stateless request is the
-  // stable protocol, and then correctly refuses `subscriptions/listen` with
-  // -32601. Omitting it produces a convincing false failure.
-  if (method !== 'initialize') {
-    headers['mcp-protocol-version'] = FINAL_PROTOCOL;
-  }
-  return headers;
-};
-
-// Every final-protocol request must carry these, or the server rejects it with
-// -32602 before the method is ever considered.
-const finalMeta = () => ({
-  '_meta': {
-    'io.modelcontextprotocol/protocolVersion': FINAL_PROTOCOL,
-    'io.modelcontextprotocol/clientCapabilities': {},
-  },
-});
-
-async function post(method, body, init = {}, name) {
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: requestHeaders(method, name),
-    body: JSON.stringify(body),
-    ...init,
-  });
-  return res;
-}
-
-/**
- * The server must negotiate the final protocol, since the subscription stream
- * does not exist in the stable one. Asserted directly rather than inferred, so
- * a server that quietly falls back is a failure instead of a pass.
- */
-async function assertFinalProtocol() {
-  const res = await post('initialize', {
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    // `initialize` negotiates the version, so it carries it in params rather
-    // than in the _meta the other final-protocol requests require.
-    params: {
-      protocolVersion: FINAL_PROTOCOL,
-      capabilities: {},
-      clientInfo: { name: 'cratesio-mcp-release-validation', version: '1.0.0' },
-    },
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(
-      `initialize returned HTTP ${res.status}: ${text.slice(0, 300)}`,
-    );
-  }
-  let negotiated;
-  try {
-    negotiated = JSON.parse(text)?.result?.protocolVersion;
-  } catch {
-    throw new Error(`initialize returned non-JSON: ${text.slice(0, 300)}`);
-  }
-  if (negotiated !== FINAL_PROTOCOL) {
-    throw new Error(
-      `server negotiated ${negotiated ?? 'nothing'}, expected ${FINAL_PROTOCOL}`,
-    );
-  }
-}
+const post = (method, body, init = {}, name) =>
+  postTo(endpoint, method, body, init, name);
 
 /**
  * Open the subscription stream and prove it opened.
@@ -303,7 +229,7 @@ const isCleanupAbort = (error) => {
   return name === 'AbortError' || /abort/i.test(message);
 };
 
-await assertFinalProtocol();
+const finalProtocol = await assertFinalProtocol(endpoint);
 
 const subscription = await openSubscription();
 let result;
@@ -325,7 +251,8 @@ for (const error of unexpected) {
 }
 
 console.log(
-  `Deployment validation passed (${result.toolCount} tools, stream confirmed ` +
-    `open, search_crates returned ${toolCall.crateCount} crates` +
+  `Deployment validation passed (protocol ${finalProtocol.protocol}, ` +
+    `${result.toolCount} tools, stream confirmed open, search_crates returned ` +
+    `${toolCall.crateCount} crates` +
     `${toolCall.version ? `, server ${toolCall.version}` : ''})`,
 );

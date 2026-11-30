@@ -4,3 +4,7 @@ CLAUDE.md
 # Agent/worker scratch artifacts -- never commit (Lesson 0)
 .worktrees/
 .claudes/
+
+# Installed by the validation scripts and the uptime workflow with --no-save,
+# never committed.
+/node_modules
