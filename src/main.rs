@@ -35,8 +35,16 @@ enum Command {
     Init(plugin::InitArgs),
 }
 
+/// The version `--version` prints and the one `serverInfo` reports.
+///
+/// Bound in one place so the two cannot drift. A published image is asked
+/// what it is through the flag; a connected client reads `serverInfo`, and
+/// the two disagreeing would be worse than having no flag at all.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(name = "cratesio-mcp")]
+#[command(version = VERSION)]
 #[command(about = "MCP server for querying crates.io", long_about = None)]
 struct Args {
     /// Transport to use
@@ -294,7 +302,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
     };
 
     let mut router = McpRouter::new()
-        .server_info("cratesio-mcp", env!("CARGO_PKG_VERSION"))
+        .server_info("cratesio-mcp", VERSION)
         .instructions(instructions)
         // The tool/resource/prompt definitions are static for the process lifetime.
         // Final-protocol clients can safely reuse their discovery responses.
@@ -936,5 +944,43 @@ mod cli_tests {
             .map(|sub| sub.get_name().to_string())
             .collect();
         assert_eq!(listed, vec!["plugin"]);
+    }
+
+    /// `docker run <image> --version` exited with "unexpected argument" until
+    /// this flag existed, so the only way to ask a published image which
+    /// version it was, was to start the server and read `serverInfo`.
+    #[test]
+    fn a_version_flag_prints_the_version_and_exits() {
+        for flag in ["--version", "-V"] {
+            let err = Args::try_parse_from(["cratesio-mcp", flag])
+                .expect_err("a version flag prints and exits rather than parsing into Args");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayVersion,
+                "{flag} should be treated as a version request"
+            );
+            assert!(
+                err.to_string().contains(VERSION),
+                "{flag} printed {err:?}, which does not name {VERSION}"
+            );
+        }
+    }
+
+    /// Guards the binding, not clap. If someone re-inlines `env!` at either
+    /// site, the flag and `serverInfo` can drift apart silently.
+    #[test]
+    fn the_flag_reports_the_same_version_serverinfo_does() {
+        assert!(
+            Args::command().render_version().contains(VERSION),
+            "the rendered version does not contain {VERSION}"
+        );
+    }
+
+    /// A bare invocation must still mean "run the server", which is what every
+    /// existing deployment relies on.
+    #[test]
+    fn adding_the_flag_did_not_make_a_subcommand_required() {
+        let args = Args::try_parse_from(["cratesio-mcp"]).expect("a bare invocation must parse");
+        assert!(args.command.is_none());
     }
 }
