@@ -12,6 +12,7 @@ use tower_mcp::{
 
 use crate::client::{Crate, Version};
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for crate health check
@@ -50,7 +51,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              report covering maturity, adoption, maintenance, security, compatibility, and \
              dependency weight. Answers: \"should I use this crate?\"",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<HealthCheckOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

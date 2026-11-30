@@ -14,6 +14,7 @@ use tower_mcp::{
 use crate::client::types::Dependency;
 use crate::client::{CratesIoClient, Error as ClientError};
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting a dependency tree
@@ -256,7 +257,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              dependencies to a configurable depth. Shows the complete dependency footprint \
              with version requirements and deduplication markers.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<DependencyTreeOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

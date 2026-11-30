@@ -12,6 +12,7 @@ use tower_mcp::{
 
 use crate::client::Version;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for the release timeline tool
@@ -50,7 +51,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              changes, MSRV bumps, license changes, yanked status, and release cadence. \
              Uses a single crates.io API call on the happy path.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<ReleaseTimelineOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

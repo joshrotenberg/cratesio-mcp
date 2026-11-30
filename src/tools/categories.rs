@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::CategoriesPage;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for listing categories
@@ -40,7 +41,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              Useful for discovering crates by domain (e.g., web-programming, \
              cryptography, database-implementations).",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CategoriesPage>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

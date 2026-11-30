@@ -12,6 +12,7 @@ use tower_mcp::{
 
 use crate::client::CratesPage;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for searching crates
@@ -45,7 +46,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Search for Rust crates on crates.io. Returns crate names, descriptions, \
              download counts, and repository links.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CratesPage>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

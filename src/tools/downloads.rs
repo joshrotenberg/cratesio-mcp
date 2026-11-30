@@ -12,6 +12,7 @@ use tower_mcp::{
 
 use crate::client::CrateDownloads;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting downloads data
@@ -28,7 +29,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get download statistics for a crate including total downloads \
              and recent download trends.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CrateDownloads>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::Version;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting a specific version
@@ -29,7 +30,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get detailed metadata for a specific crate version including \
              license, MSRV, download count, and yanked status.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<Version>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

@@ -9,6 +9,7 @@ use tower_mcp::{
 
 use crate::client::Summary;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 pub fn build(state: Arc<AppState>) -> Tool {
@@ -18,7 +19,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get crates.io summary statistics including total crates, downloads, \
              new crates, most downloaded, and recently updated crates.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<Summary>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

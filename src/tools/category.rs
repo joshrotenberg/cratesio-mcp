@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::Category;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting a category
@@ -27,7 +28,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get details about a specific crates.io category by slug, \
              including its description and crate count.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<Category>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

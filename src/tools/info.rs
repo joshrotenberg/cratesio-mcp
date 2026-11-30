@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::CrateResponse;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting crate info
@@ -27,7 +28,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get detailed information about a specific crate including description, \
              links, download stats, keywords, and categories.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CrateResponse>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::User;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{CollectionOutput, schema, structured};
 
 /// Input for getting owners
@@ -27,7 +28,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get the owners/maintainers of a crate. Shows GitHub usernames \
              and team memberships.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CollectionOutput<User>>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

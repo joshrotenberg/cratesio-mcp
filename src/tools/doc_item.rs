@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::docs::format;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{DocumentOutput, schema, structured};
 
 /// Input for getting item documentation
@@ -37,7 +38,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              from docs.rs. Includes the item's signature, doc comments, and for structs, \
              the list of public methods.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<DocumentOutput>())
         .extractor_handler(
             state,

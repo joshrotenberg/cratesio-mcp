@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::CrateDownloads;
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting per-version downloads
@@ -30,7 +31,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get daily download statistics for a specific crate version. \
              Shows the download trend over the last 90 days for that version.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CrateDownloads>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(
