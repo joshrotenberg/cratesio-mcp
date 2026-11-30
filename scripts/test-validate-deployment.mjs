@@ -27,6 +27,7 @@ import {
   finalMeta,
   post,
 } from './lib/final-protocol.mjs';
+import { TOOL_QUERY, validateToolCall } from './lib/tool-call.mjs';
 
 const STABLE_PROTOCOL = '2025-11-25';
 const TOOLS = [{ name: 'search_crates' }, { name: 'get_crate_info' }];
@@ -279,5 +280,210 @@ describe('final-protocol request helpers', () => {
 
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error.code, -32602);
+  });
+});
+
+// A good search_crates result, in the deployment's shape. Each test below
+// breaks exactly one field of it, so a failure names the assertion that caught
+// it rather than a fixture that was wrong in several ways at once.
+const toolResult = () => ({
+  content: [{ type: 'text', text: `Found 9 crates matching '${TOOL_QUERY}'` }],
+  structuredContent: {
+    crates: [{ name: TOOL_QUERY }, { name: 'tower-mcp-macros' }],
+    meta: { total: 9 },
+  },
+  _meta: {
+    'io.modelcontextprotocol/serverInfo': { name: 'fixture', version: '9.9.9' },
+  },
+});
+
+/**
+ * Mirrors the deployment's tools/call, SEP-2243 included.
+ *
+ * Mcp-Name is mandatory here because it is mandatory there. That is what #197
+ * was: mcp-repl 0.1.7 did not send it, the server answered 400 -32020, and the
+ * client hung until the deadline. If anyone drops the header from the request
+ * helper, these tests fail with the deployment's own error rather than passing
+ * against a fixture that did not care.
+ */
+const toolCallLike =
+  (mutate = (result) => result) =>
+  ({ req, res, body }) => {
+    if (!req.headers['mcp-method']) {
+      return rpcError(res, 400, body?.id, -32020, 'Mcp-Method header is required');
+    }
+    if (!req.headers['mcp-name']) {
+      return rpcError(
+        res,
+        400,
+        body?.id,
+        -32020,
+        'Mcp-Name header is required for tools/call requests',
+      );
+    }
+    if (body?.params?._meta === undefined) {
+      return rpcError(
+        res,
+        400,
+        body?.id,
+        -32602,
+        'Modern requests require a _meta object',
+      );
+    }
+    return json(
+      res,
+      200,
+      { jsonrpc: '2.0', id: body.id, result: mutate(toolResult()) },
+      { 'mcp-protocol-version': FINAL_PROTOCOL },
+    );
+  };
+
+describe('validateToolCall', () => {
+  it('passes against a server that returns a sane tool result', async () => {
+    const fixture = await start(toolCallLike());
+
+    const outcome = await validateToolCall(fixture.url, {
+      expectedVersion: 'v9.9.9',
+    });
+
+    assert.deepEqual(outcome, { crateCount: 2, version: '9.9.9' });
+  });
+
+  it('sends the headers and _meta the final protocol requires', async () => {
+    const fixture = await start(toolCallLike());
+
+    await validateToolCall(fixture.url, { expectedVersion: '' });
+
+    const sent = fixture.requests.at(-1);
+    assert.equal(sent.headers['mcp-method'], 'tools/call');
+    assert.equal(sent.headers['mcp-name'], 'search_crates');
+    assert.equal(sent.headers['mcp-protocol-version'], FINAL_PROTOCOL);
+    assert.equal(sent.body.method, 'tools/call');
+    assert.equal(sent.body.params.name, 'search_crates');
+    assert.deepEqual(sent.body.params._meta, finalMeta()._meta);
+  });
+
+  it('skips the version check when no version is expected', async () => {
+    const fixture = await start(toolCallLike());
+
+    const outcome = await validateToolCall(fixture.url, {
+      expectedVersion: '',
+    });
+
+    assert.equal(outcome.version, '9.9.9');
+  });
+
+  it('fails when the served version is not the released one', async () => {
+    const fixture = await start(toolCallLike());
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: 'v0.5.0' }),
+      /server reported version 9\.9\.9, expected 0\.5\.0/,
+    );
+  });
+
+  it('fails when the tool reports an error', async () => {
+    const fixture = await start(
+      toolCallLike((result) => ({ ...result, isError: true })),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /isError was true/,
+    );
+  });
+
+  it('fails when the crate list is empty', async () => {
+    const fixture = await start(
+      toolCallLike((result) => {
+        result.structuredContent.crates = [];
+        return result;
+      }),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /structuredContent\.crates was empty/,
+    );
+  });
+
+  it('fails when the crate searched for is not in the list', async () => {
+    const fixture = await start(
+      toolCallLike((result) => {
+        result.structuredContent.crates = [{ name: 'serde' }];
+        return result;
+      }),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      new RegExp(`did not include ${TOOL_QUERY}`),
+    );
+  });
+
+  it('fails when the result total is zero', async () => {
+    const fixture = await start(
+      toolCallLike((result) => {
+        result.structuredContent.meta.total = 0;
+        return result;
+      }),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /meta\.total was not greater than zero/,
+    );
+  });
+
+  it('fails when no text content part mentions the crate', async () => {
+    const fixture = await start(
+      toolCallLike((result) => {
+        result.content = [{ type: 'text', text: 'nothing relevant' }];
+        return result;
+      }),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      new RegExp(`no text content part mentioned ${TOOL_QUERY}`),
+    );
+  });
+
+  it('fails when the server rejects the request outright', async () => {
+    const fixture = await start(({ res, body }) =>
+      rpcError(res, 400, body?.id, -32020, 'Mcp-Name header is required'),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /tools\/call returned HTTP 400/,
+    );
+  });
+
+  it('fails when the server answers with a JSON-RPC error at HTTP 200', async () => {
+    const fixture = await start(({ res, body }) =>
+      json(res, 200, {
+        jsonrpc: '2.0',
+        id: body?.id,
+        error: { code: -32602, message: 'Unknown tool' },
+      }),
+    );
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /tools\/call returned \{"code":-32602/,
+    );
+  });
+
+  it('fails when the server answers with something that is not JSON', async () => {
+    const fixture = await start(({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>proxy error</html>');
+    });
+
+    await assert.rejects(
+      () => validateToolCall(fixture.url, { expectedVersion: '' }),
+      /tools\/call returned non-JSON/,
+    );
   });
 });

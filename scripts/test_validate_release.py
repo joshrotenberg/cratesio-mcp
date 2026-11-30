@@ -2,6 +2,14 @@
 
 Run with: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 Requires bash, jq, and GNU timeout (or gtimeout on macOS).
+
+The tool-result assertions this file used to drive are not gone, they moved.
+#197 removed validate_tool_result, which called search_crates through
+mcp-repl, because tower-mcp 0.30 made the SEP-2243 Mcp-Name header mandatory
+on tools/call and the pinned mcp-repl 0.1.7 does not send it. The same
+assertions now live in validateToolCall and are tested against fixture
+servers in test-validate-deployment.mjs, which is also where the
+EXPECTED_VERSION check is exercised.
 """
 
 import copy
@@ -22,23 +30,12 @@ PHASES = (
     "tools/list (stable)",
     "tools/list (2026-07-28)",
     "deployment probe",
-    "search_crates (2026-07-28)",
 )
 TOOLS = [{
     "name": "search_crates",
     "outputSchema": {"type": "object", "required": ["crates", "meta"]},
     "annotations": {"readOnlyHint": True, "idempotentHint": True},
 }]
-RESULT = {
-    "isError": False,
-    "structuredContent": {
-        "crates": [{"name": "tower-mcp"}],
-        "meta": {"total": 1},
-    },
-    "content": [{"type": "text", "text": "tower-mcp"}],
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"version": "0.4.4"}},
-}
-
 # Both binaries are replaced, so these tests never contact the deployment or
 # need mcp-repl / the TypeScript client installed. The timeout utility is real.
 FAKE_COMMAND = r'''
@@ -61,12 +58,10 @@ else:
     assert len(args) == 7, args
     assert args[:1] == ["--protocol"], args
     assert args[2:6] == ["--http", "http://offline.invalid/", "--json", "-e"], args
-    if args[6] == "tools":
-        phase = "tools/list (" + args[1] + ")"
-    else:
-        assert args[1] == "2026-07-28", args
-        assert args[6] == "search_crates query=tower-mcp", args
-        phase = "search_crates (2026-07-28)"
+    # mcp-repl only carries the schema and annotation checks now; the tool
+    # call it used to make was removed in #197.
+    assert args[6] == "tools", args
+    phase = "tools/list (" + args[1] + ")"
 
 def record(**extra):
     with (root / "calls.jsonl").open("a") as log:
@@ -100,8 +95,6 @@ elif mode == "fail":
     sys.exit(42)
 elif phase.startswith("tools/list"):
     print(json.dumps(config["tools"]))
-elif phase.startswith("search_crates"):
-    print(json.dumps(config["result"]))
 else:
     print("Deployment validation passed (offline fixture)")
 '''
@@ -145,7 +138,7 @@ class ReleaseValidationTests(unittest.TestCase):
             executable = self.bin / name
             executable.write_text("#!" + sys.executable + "\n" + FAKE_COMMAND)
             executable.chmod(0o755)
-        self.config = {"tools": copy.deepcopy(TOOLS), "result": copy.deepcopy(RESULT)}
+        self.config = {"tools": copy.deepcopy(TOOLS)}
 
     def tearDown(self):
         self.cleanup_processes()
@@ -200,11 +193,10 @@ class ReleaseValidationTests(unittest.TestCase):
                 self.fail("Validation exceeded the test deadline:\n" + stdout + stderr)
         return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr), time.monotonic() - started
 
-    def test_success_preserves_all_four_phases_and_version_check(self):
+    def test_success_runs_every_phase_in_order(self):
         result, _ = self.run_validation()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("MCP release validation passed", result.stdout)
-        self.assertIn('"version": "0.4.4"', result.stdout)
         self.assertEqual([call["phase"] for call in self.calls()], list(PHASES))
 
     def test_each_hung_phase_times_out_and_exhausts_retries(self):
@@ -269,7 +261,7 @@ class ReleaseValidationTests(unittest.TestCase):
         result, _ = self.run_validation()
         self.assertEqual(result.returncode, 1)
         self.assertIn("fixture subprocess failed", result.stderr)
-        self.assertIn("search_crates failed using the final lifecycle", result.stderr)
+        self.assertIn("deployment validation failed", result.stderr)
         self.assertNotIn("timed out", result.stderr)
 
     def test_schema_and_annotation_checks_still_reject_bad_tools(self):
@@ -283,28 +275,6 @@ class ReleaseValidationTests(unittest.TestCase):
                 result, _ = self.run_validation()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("missing its expected schema or annotations", result.stderr)
-
-    def test_tool_result_checks_still_reject_bad_results(self):
-        for defect in ("isError", "crates", "total", "text"):
-            with self.subTest(defect=defect):
-                self.config["result"] = copy.deepcopy(RESULT)
-                fixture = self.config["result"]
-                if defect == "isError":
-                    fixture["isError"] = True
-                elif defect == "crates":
-                    fixture["structuredContent"]["crates"] = []
-                elif defect == "total":
-                    fixture["structuredContent"]["meta"]["total"] = 0
-                else:
-                    fixture["content"] = []
-                result, _ = self.run_validation()
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("unexpected tool result", result.stderr)
-
-    def test_wrong_release_version_still_fails(self):
-        result, _ = self.run_validation(expected_version="v0.4.5")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("live server version does not match release v0.4.5", result.stderr)
 
     def test_invalid_timeout_is_rejected_before_running_subprocesses(self):
         for timeout in ("0", "-1", "nonsense", "", "1.5"):
