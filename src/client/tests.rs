@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::CratesIoClient;
@@ -370,6 +370,110 @@ async fn crates_search_parses_response() {
     assert_eq!(page.crates[0].max_version, "0.6.0");
     assert_eq!(page.crates[0].downloads, 1721);
     assert_eq!(page.crates[1].name, "rmcp");
+}
+
+// ── crates_by_ids ──────────────────────────────────────────────────────────
+
+const IDS_JSON: &str = r#"{
+    "crates": [
+        {
+            "name": "serde",
+            "max_version": "1.0.229",
+            "description": "A serialization framework",
+            "downloads": 100,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-02-01T00:00:00.000000Z"
+        },
+        {
+            "name": "tokio",
+            "max_version": "1.54.1",
+            "description": "An async runtime",
+            "downloads": 200,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-02-01T00:00:00.000000Z"
+        }
+    ],
+    "meta": { "total": 2 }
+}"#;
+
+#[tokio::test]
+async fn crates_by_ids_sends_one_request_per_name_set() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .and(query_param("ids[]", "serde"))
+        .and(query_param("per_page", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(IDS_JSON, "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server.uri());
+    let names = vec![
+        "serde".to_string(),
+        "tokio".to_string(),
+        "does-not-exist".to_string(),
+    ];
+    let crates = client.crates_by_ids(&names).await.unwrap();
+
+    // Three names, one request. This is the whole point of the method.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // A name with no crate is simply absent rather than an error.
+    assert_eq!(crates.len(), 2);
+    assert_eq!(crates[0].name, "serde");
+    assert_eq!(crates[0].max_version, "1.0.229");
+    assert_eq!(crates[1].name, "tokio");
+    assert_eq!(crates[1].max_version, "1.54.1");
+}
+
+#[tokio::test]
+async fn crates_by_ids_sends_every_name_and_an_explicit_per_page() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(IDS_JSON, "application/json"))
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server.uri());
+    let names = vec!["serde".to_string(), "tokio".to_string()];
+    client.crates_by_ids(&names).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let pairs: Vec<(String, String)> = requests[0]
+        .url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    assert!(
+        pairs.contains(&("ids[]".to_string(), "serde".to_string())),
+        "serde should be sent as an ids[] value: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("ids[]".to_string(), "tokio".to_string())),
+        "tokio should be sent as an ids[] value: {pairs:?}"
+    );
+    // Without per_page the index returns 10 results and pages the rest away,
+    // which would silently drop names from a larger lookup.
+    assert!(
+        pairs.contains(&("per_page".to_string(), "2".to_string())),
+        "per_page must be sent explicitly: {pairs:?}"
+    );
+}
+
+#[tokio::test]
+async fn crates_by_ids_makes_no_request_for_an_empty_name_list() {
+    let server = MockServer::start().await;
+    let client = test_client(&server.uri());
+
+    let crates = client.crates_by_ids(&[]).await.unwrap();
+
+    assert!(crates.is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
 
 // ── crate_downloads ────────────────────────────────────────────────────────

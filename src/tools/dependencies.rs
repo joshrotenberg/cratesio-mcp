@@ -125,6 +125,7 @@ mod tests {
     use crate::client::CratesIoClient;
     use crate::client::docsrs::DocsRsClient;
     use crate::client::osv::OsvClient;
+    use crate::deps_cache::DepsCache;
     use crate::docs::cache::DocsCache;
     use crate::state::AppState;
 
@@ -146,6 +147,8 @@ mod tests {
             )
             .unwrap(),
             docs_cache: DocsCache::new(10, Duration::from_secs(3600)),
+            deps_cache: DepsCache::new(10, Duration::from_secs(900)),
+            tool_budget: Duration::from_secs(30),
         })
     }
 

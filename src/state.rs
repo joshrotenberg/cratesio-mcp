@@ -5,7 +5,12 @@ use std::time::Duration;
 use crate::client::CratesIoClient;
 use crate::client::docsrs::DocsRsClient;
 use crate::client::osv::OsvClient;
+use crate::deps_cache::DepsCache;
 use crate::docs::cache::DocsCache;
+
+/// Wall-clock tool budget used by the test constructors. Long enough that a
+/// wiremock-backed test never trips it by accident.
+const TEST_TOOL_BUDGET: Duration = Duration::from_secs(30);
 
 /// Shared state for the MCP server
 pub struct AppState {
@@ -17,6 +22,18 @@ pub struct AppState {
     pub osv_client: OsvClient,
     /// Cache for parsed rustdoc JSON
     pub docs_cache: DocsCache,
+    /// Cache for crate version and dependency lookups
+    pub deps_cache: DepsCache,
+    /// Wall-clock budget a single multi-call tool may spend before it must
+    /// return what it has.
+    ///
+    /// Tools that walk a graph (`get_dependency_tree`) pay roughly
+    /// `--rate-limit-ms` per outbound call, because
+    /// `CratesIoClient::throttle` serializes them all. Left unbounded such a
+    /// walk outlives `--request-timeout-secs` and the caller gets a timeout
+    /// instead of a result. Derived from the inbound request timeout so it
+    /// tracks however the deployment is configured.
+    pub tool_budget: Duration,
 }
 
 impl AppState {
@@ -27,11 +44,18 @@ impl AppState {
     /// * `http_timeout` - Per-request timeout for all outbound HTTP calls
     /// * `docs_cache_max_entries` - Maximum cached rustdoc JSON entries
     /// * `docs_cache_ttl` - TTL for cached rustdoc JSON entries
+    /// * `deps_cache_max_entries` - Maximum cached version and dependency entries
+    /// * `deps_cache_ttl` - TTL for cached version and dependency entries
+    /// * `tool_budget` - Wall-clock budget for a single multi-call tool
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         rate_limit: Duration,
         http_timeout: Duration,
         docs_cache_max_entries: usize,
         docs_cache_ttl: Duration,
+        deps_cache_max_entries: usize,
+        deps_cache_ttl: Duration,
+        tool_budget: Duration,
     ) -> Result<Self, tower_mcp::BoxError> {
         let user_agent = "cratesio-mcp (https://github.com/joshrotenberg/cratesio-mcp)";
         let client = CratesIoClient::new(user_agent, rate_limit, http_timeout)
@@ -41,12 +65,15 @@ impl AppState {
         let osv_client = OsvClient::new(user_agent, http_timeout)
             .map_err(|e| format!("Failed to create OSV client: {e}"))?;
         let docs_cache = DocsCache::new(docs_cache_max_entries, docs_cache_ttl);
+        let deps_cache = DepsCache::new(deps_cache_max_entries, deps_cache_ttl);
 
         Ok(Self {
             client,
             docsrs_client,
             osv_client,
             docs_cache,
+            deps_cache,
+            tool_budget,
         })
     }
 
@@ -76,12 +103,15 @@ impl AppState {
         let osv_client = OsvClient::new(user_agent, timeout)
             .map_err(|e| format!("Failed to create OSV client: {e}"))?;
         let docs_cache = DocsCache::new(10, Duration::from_secs(60));
+        let deps_cache = DepsCache::new(10, Duration::from_secs(60));
 
         Ok(Self {
             client,
             docsrs_client,
             osv_client,
             docs_cache,
+            deps_cache,
+            tool_budget: TEST_TOOL_BUDGET,
         })
     }
 
@@ -107,12 +137,15 @@ impl AppState {
         let osv_client = OsvClient::with_base_url(user_agent, timeout, osv_url)
             .map_err(|e| format!("Failed to create OSV client: {e}"))?;
         let docs_cache = DocsCache::new(10, Duration::from_secs(60));
+        let deps_cache = DepsCache::new(10, Duration::from_secs(60));
 
         Ok(Self {
             client,
             docsrs_client,
             osv_client,
             docs_cache,
+            deps_cache,
+            tool_budget: TEST_TOOL_BUDGET,
         })
     }
 }

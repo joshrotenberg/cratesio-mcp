@@ -94,6 +94,22 @@ struct Args {
     #[arg(long, default_value = "3600")]
     docs_cache_ttl_secs: u64,
 
+    /// Maximum number of cached crate version and dependency-list entries.
+    /// Used by graph-walking tools (get_dependency_tree) to avoid repeating
+    /// rate-limited crates.io calls across requests.
+    #[arg(long, default_value = "1000")]
+    deps_cache_max_entries: usize,
+
+    /// TTL for cached crate version and dependency-list entries (in seconds)
+    #[arg(long, default_value = "900")]
+    deps_cache_ttl_secs: u64,
+
+    /// Fraction of --request-timeout-secs a single multi-call tool may spend
+    /// before it returns a partial result. Below 1.0 so the tool answers
+    /// instead of being cut off by the request timeout.
+    #[arg(long, default_value = "0.7")]
+    tool_budget_fraction: f64,
+
     /// Log the client IP and User-Agent of a sampled subset of HTTP requests
     /// (HTTP transport only). Off by default; enable for diagnosing the source
     /// of unexpected traffic. Logs end-user IP addresses when on.
@@ -142,12 +158,17 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
     let rate_limit = Duration::from_millis(args.rate_limit_ms);
     let http_timeout = Duration::from_secs(args.http_timeout_secs);
     let docs_cache_ttl = Duration::from_secs(args.docs_cache_ttl_secs);
+    let deps_cache_ttl = Duration::from_secs(args.deps_cache_ttl_secs);
+    let tool_budget = tool_budget(args.request_timeout_secs, args.tool_budget_fraction);
     let state = Arc::new(
         AppState::new(
             rate_limit,
             http_timeout,
             args.docs_cache_max_entries,
             docs_cache_ttl,
+            args.deps_cache_max_entries,
+            deps_cache_ttl,
+            tool_budget,
         )
         .map_err(|e| format!("Failed to create state: {}", e))?,
     );
@@ -629,10 +650,98 @@ async fn log_http_request(
     next.run(req).await
 }
 
+/// Smallest tool budget worth handing out. A fraction small enough to land
+/// below this leaves no room for even the first few rate-limited calls, so
+/// clamp instead of handing a tool a budget it is guaranteed to blow.
+const MIN_TOOL_BUDGET: Duration = Duration::from_secs(5);
+
+/// Wall-clock budget a single multi-call tool may spend, as a fraction of the
+/// inbound request timeout.
+///
+/// The gap matters: a graph-walking tool pays roughly `--rate-limit-ms` per
+/// outbound call and has to serialize, format and write its answer after the
+/// last one. Spending the whole request timeout on the walk means the response
+/// is still being built when the timeout fires, so the caller gets nothing.
+///
+/// A non-finite or non-positive fraction falls back to the full timeout,
+/// clamped as below; the result never exceeds the timeout and never drops
+/// below [`MIN_TOOL_BUDGET`].
+fn tool_budget(request_timeout_secs: u64, fraction: f64) -> Duration {
+    let timeout = Duration::from_secs(request_timeout_secs);
+    let fraction = if fraction.is_finite() && fraction > 0.0 {
+        fraction.min(1.0)
+    } else {
+        1.0
+    };
+    let budget = timeout.mul_f64(fraction);
+    budget.clamp(MIN_TOOL_BUDGET.min(timeout), timeout)
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn tool_budget_leaves_room_under_the_request_timeout() {
+        // The documented defaults: 30 s request timeout, 0.7 fraction.
+        assert_eq!(tool_budget(30, 0.7), Duration::from_secs(21));
+    }
+
+    #[test]
+    fn tool_budget_never_exceeds_the_request_timeout() {
+        assert_eq!(tool_budget(30, 1.0), Duration::from_secs(30));
+        assert_eq!(tool_budget(30, 4.0), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn tool_budget_falls_back_on_a_nonsense_fraction() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                tool_budget(30, bad),
+                Duration::from_secs(30),
+                "fraction {bad} should fall back to the full timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_budget_clamps_up_to_the_floor() {
+        // 0.01 of 30 s is 300 ms, far too little to make any call.
+        assert_eq!(tool_budget(30, 0.01), MIN_TOOL_BUDGET);
+    }
+
+    #[test]
+    fn tool_budget_never_exceeds_a_timeout_below_the_floor() {
+        // A request timeout under the floor wins: handing out more than the
+        // timeout would guarantee the cutoff we are trying to avoid.
+        assert_eq!(tool_budget(2, 0.7), Duration::from_secs(2));
+        assert_eq!(tool_budget(2, 1.0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deps_cache_and_budget_flags_parse() {
+        let args = Args::parse_from([
+            "cratesio-mcp",
+            "--deps-cache-max-entries",
+            "250",
+            "--deps-cache-ttl-secs",
+            "60",
+            "--tool-budget-fraction",
+            "0.5",
+        ]);
+        assert_eq!(args.deps_cache_max_entries, 250);
+        assert_eq!(args.deps_cache_ttl_secs, 60);
+        assert_eq!(args.tool_budget_fraction, 0.5);
+    }
+
+    #[test]
+    fn deps_cache_and_budget_defaults_are_documented_values() {
+        let args = Args::parse_from(["cratesio-mcp"]);
+        assert_eq!(args.deps_cache_max_entries, 1000);
+        assert_eq!(args.deps_cache_ttl_secs, 900);
+        assert_eq!(args.tool_budget_fraction, 0.7);
+    }
 
     /// clap's own consistency checks: duplicate flags, bad defaults, a
     /// subcommand that collides with a top-level argument.
