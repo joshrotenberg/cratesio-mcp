@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-11-30
+
+### Bug Fixes
+
+- **http:** Stamp the request id onto cached responses ([#200](https://github.com/joshrotenberg/cratesio-mcp/pull/200))
+
+### Features
+
+- **cli:** Replace init with a plugin subcommand group ([#195](https://github.com/joshrotenberg/cratesio-mcp/pull/195))
+
+
+
 ## [0.5.0] - 2026-11-30
 
 ### Security
