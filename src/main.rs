@@ -2,17 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use cratesio_mcp::{prompts, resources, state::AppState, tools};
+use cratesio_mcp::{middleware, prompts, resources, state::AppState, tools};
 use tower::ServiceBuilder;
 use tower::timeout::TimeoutLayer;
 use tower_mcp::protocol::{
-    CacheScope, CallToolParams, CompleteParams, CompleteResult, Completion, CompletionReference,
-    DeprecationInfo, McpRequest,
+    CacheScope, CompleteParams, CompleteResult, Completion, CompletionReference, DeprecationInfo,
 };
-use tower_mcp::router::{RouterRequest, RouterResponse};
 use tower_mcp::{HttpTransport, McpRouter, McpTracingLayer, StdioTransport};
 use tower_resilience::bulkhead::BulkheadLayer;
-use tower_resilience::cache::SharedCacheLayer;
 use tower_resilience::ratelimiter::RateLimiterLayer;
 
 mod plugin;
@@ -517,44 +514,18 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 .max_wait_duration(Duration::from_millis(500))
                 .build();
 
-            // Response caching for tool calls using SharedCacheLayer.
-            // SharedCacheLayer shares the cache store across all layer() calls,
-            // so all HTTP sessions share the same cache (unlike regular CacheLayer).
-            // The key extractor creates cache keys only for tool calls (tools/call).
-            // Other MCP methods (list_tools, initialize, ping) get unique keys
-            // that never match, effectively bypassing the cache.
-            let cache: SharedCacheLayer<RouterRequest, String, RouterResponse> =
-                SharedCacheLayer::builder()
-                    .max_size(args.cache_max_size)
-                    .ttl(Duration::from_secs(args.cache_ttl_secs))
-                    .key_extractor(|req: &RouterRequest| -> String {
-                        // Only cache tool calls - create deterministic key from tool name + args
-                        match &req.inner {
-                            McpRequest::CallTool(CallToolParams {
-                                name, arguments, ..
-                            }) => {
-                                // Serialize arguments to create stable cache key
-                                let args_str = serde_json::to_string(arguments).unwrap_or_default();
-                                format!("tool:{}:{}", name, args_str)
-                            }
-                            // All other methods bypass the cache. Use a
-                            // process-unique counter -- NOT the client-supplied
-                            // request id, which a client may reuse and thereby
-                            // collide on a stale entry (see #132) -- so each
-                            // non-tool request gets a key that can never hit.
-                            _ => {
-                                use std::sync::atomic::{AtomicU64, Ordering};
-                                static NON_TOOL_NONCE: AtomicU64 = AtomicU64::new(0);
-                                format!(
-                                    "nocache:{}",
-                                    NON_TOOL_NONCE.fetch_add(1, Ordering::Relaxed)
-                                )
-                            }
-                        }
-                    })
-                    .on_hit(|| tracing::debug!("Cache hit"))
-                    .on_miss(|| tracing::debug!("Cache miss"))
-                    .build();
+            // Response caching for tool calls, plus the correlation-id repair
+            // that a shared response cache needs. One store is shared across
+            // every HTTP session, and only tool calls get a key that can hit.
+            //
+            // The two come as one stack on purpose: a hit replays the stored
+            // RouterResponse whole, correlation id included, so a cache applied
+            // without the repair answers the caller with another request's id
+            // (#199). See src/middleware.rs.
+            let cache = middleware::response_cache_stack(
+                args.cache_max_size,
+                Duration::from_secs(args.cache_ttl_secs),
+            );
 
             let builder = ServiceBuilder::new()
                 // Outer layers (applied first on request, last on response)
