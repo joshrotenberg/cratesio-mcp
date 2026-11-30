@@ -10,6 +10,7 @@ use tower_mcp::{
 };
 
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for comparing crates
@@ -41,7 +42,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Compare two or more crates side by side. Returns a structured comparison of \
              downloads, versions, dependencies, reverse dependencies, and freshness.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<ComparisonOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

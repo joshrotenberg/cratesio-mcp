@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::docs::format;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{DocumentOutput, schema, structured};
 
 /// Input for browsing crate documentation
@@ -38,7 +39,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              in a module with brief descriptions. Use module_path to \
              navigate into sub-modules.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<DocumentOutput>())
         .extractor_handler(
             state,

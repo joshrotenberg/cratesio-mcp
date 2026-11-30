@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::docs::format;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{DocSearchMatch, SearchDocsOutput, schema, structured};
 
 /// Input for searching crate documentation
@@ -44,7 +45,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              Returns matching functions, structs, traits, etc. with their paths \
              and brief descriptions. Case-insensitive substring match.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<SearchDocsOutput>())
         .extractor_handler(
             state,

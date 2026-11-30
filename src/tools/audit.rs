@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::osv::OsvVulnerability;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for auditing dependencies
@@ -128,7 +129,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Check a crate's dependencies against the OSV.dev vulnerability database \
              (RustSec + GHSA + NVD). Returns known vulnerabilities for each dependency.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<AuditOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

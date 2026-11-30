@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::KeywordsPage;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for listing keywords
@@ -39,7 +40,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "List crates.io keywords with the number of crates using each. \
              Useful for discovering crates by tag (e.g., async, cli, parser, serialization).",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<KeywordsPage>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

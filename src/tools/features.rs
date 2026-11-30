@@ -10,6 +10,7 @@ use tower_mcp::{
 };
 
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{FeaturesOutput, schema, structured};
 
 /// Input for getting feature flags
@@ -30,7 +31,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              and their sub-feature/dependency activations. Useful for understanding \
              what optional functionality a crate provides.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<FeaturesOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

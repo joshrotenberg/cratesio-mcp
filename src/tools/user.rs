@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::User;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting user info
@@ -24,7 +25,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
     ToolBuilder::new("get_user")
         .title("Get User")
         .description("Get a crates.io user's profile information by their GitHub username.")
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<User>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

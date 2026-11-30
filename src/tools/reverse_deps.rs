@@ -11,6 +11,7 @@ use tower_mcp::{
 };
 
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::{
     client::ReverseDependencies,
     tools::output::{schema, structured},
@@ -30,7 +31,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get crates that depend on the specified crate (reverse dependencies). \
              Useful for understanding a crate's ecosystem impact.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<ReverseDependencies>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

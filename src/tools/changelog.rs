@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::changelog::ChangelogResult;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for fetching a crate's changelog
@@ -68,7 +69,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              If a version is provided, returns only that version's section. \
              Only GitHub repositories are supported.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<ChangelogOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

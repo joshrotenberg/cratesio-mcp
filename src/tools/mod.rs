@@ -3,6 +3,7 @@
 //! Each tool corresponds to a crates.io API endpoint.
 
 pub mod alternatives;
+pub mod annotations;
 pub mod audit;
 pub mod authors;
 pub mod categories;
@@ -167,6 +168,75 @@ mod tests {
         assert!(
             missing.is_empty(),
             "these tools declare no outputSchema: {missing:?}"
+        );
+    }
+
+    /// Every tool reaches an external service, so every tool must declare the
+    /// full hint set, `openWorldHint` included.
+    ///
+    /// Regression guard for #182, where no tool declared `openWorldHint` at
+    /// all. Clients applying the spec default read the tools as open-world
+    /// anyway, which is correct, but the server never said so, and an
+    /// undeclared hint is indistinguishable from a deliberate `false`.
+    #[tokio::test]
+    async fn every_tool_declares_the_full_read_only_open_world_hints() {
+        let expected = annotations::read_only_open_world();
+        let offenders: Vec<String> = all_tools()
+            .iter()
+            .filter_map(|tool| match &tool.annotations {
+                Some(got)
+                    if got.read_only_hint == expected.read_only_hint
+                        && got.destructive_hint == expected.destructive_hint
+                        && got.idempotent_hint == expected.idempotent_hint
+                        && got.open_world_hint == expected.open_world_hint =>
+                {
+                    None
+                }
+                Some(got) => Some(format!(
+                    "{}: read_only={:?} destructive={:?} idempotent={:?} open_world={:?}",
+                    tool.name,
+                    got.read_only_hint,
+                    got.destructive_hint,
+                    got.idempotent_hint,
+                    got.open_world_hint
+                )),
+                None => Some(format!("{}: declares no annotations at all", tool.name)),
+            })
+            .collect();
+
+        assert!(
+            offenders.is_empty(),
+            "every tool must declare read_only=true, destructive=false, \
+             idempotent=true, open_world=true; these do not:\n  {}",
+            offenders.join("\n  ")
+        );
+    }
+
+    /// The hints have to survive serialization, not just exist in the struct.
+    ///
+    /// This is the half of #182 that tower-mcp 0.30 fixed: before it the hints
+    /// were `bool` and any hint equal to the spec default was skipped on the way
+    /// out, so a declared `openWorldHint: true` never reached the client
+    /// (joshrotenberg/tower-mcp#1720). Asserting the struct alone would not have
+    /// caught that.
+    #[tokio::test]
+    async fn the_declared_hints_survive_serialization() {
+        let tool = info::build(state());
+        let json = serde_json::to_value(tool.definition()).expect("tool definition serializes");
+        let hints = json
+            .get("annotations")
+            .unwrap_or_else(|| panic!("no annotations in {json:#}"));
+
+        assert_eq!(hints.get("readOnlyHint"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            hints.get("destructiveHint"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(hints.get("idempotentHint"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            hints.get("openWorldHint"),
+            Some(&serde_json::json!(true)),
+            "openWorldHint must reach the wire, not just the struct: {hints:#}"
         );
     }
 

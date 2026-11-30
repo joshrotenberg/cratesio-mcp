@@ -10,6 +10,7 @@ use tower_mcp::{
 };
 
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{DocumentOutput, schema, structured};
 
 /// Input for getting a crate's README
@@ -29,7 +30,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get the README content for a crate version. Returns the rendered README \
              from the crate's published package. Defaults to the latest version.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<DocumentOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

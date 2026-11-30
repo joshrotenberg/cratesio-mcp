@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::{Crate, CratesQuery, Sort};
 use crate::state::{AppState, format_number};
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for finding alternative crates
@@ -44,7 +45,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
              to search for related crates, then returns a comparison table showing downloads, \
              recent activity, and descriptions.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<AlternativesOutput>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

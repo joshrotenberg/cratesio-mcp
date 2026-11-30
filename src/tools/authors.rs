@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::Authors;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{schema, structured};
 
 /// Input for getting crate authors
@@ -30,7 +31,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get the authors of a specific crate version. Authors are the people \
              listed in the Cargo.toml [package].authors field.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<Authors>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(

@@ -11,6 +11,7 @@ use tower_mcp::{
 
 use crate::client::Dependency;
 use crate::state::AppState;
+use crate::tools::annotations::read_only_open_world;
 use crate::tools::output::{CollectionOutput, schema, structured};
 
 /// Input for getting dependencies
@@ -33,7 +34,7 @@ pub fn build(state: Arc<AppState>) -> Tool {
             "Get dependencies for a crate version. Shows required and optional deps, \
              version requirements, and whether they're build or dev dependencies.",
         )
-        .read_only_safe()
+        .annotations(read_only_open_world())
         .output_schema(schema::<CollectionOutput<Dependency>>())
         .icon("https://crates.io/assets/cargo.png")
         .extractor_handler(
