@@ -15,7 +15,7 @@ use tower_resilience::bulkhead::BulkheadLayer;
 use tower_resilience::cache::SharedCacheLayer;
 use tower_resilience::ratelimiter::RateLimiterLayer;
 
-mod init;
+mod plugin;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Transport {
@@ -27,8 +27,15 @@ enum Transport {
 /// existing invocation relies on.
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Register this server with an MCP client (Claude Code, Codex)
-    Init(init::InitArgs),
+    /// Manage this server's registration with Claude Code and Codex
+    Plugin(plugin::PluginArgs),
+
+    /// Deprecated alias for `plugin install`.
+    ///
+    /// Hidden from help but still accepted: the crate is published, so an
+    /// `init` line written down before the rename keeps working.
+    #[command(hide = true)]
+    Init(plugin::InitArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -124,17 +131,23 @@ struct Args {
 async fn main() -> Result<(), tower_mcp::BoxError> {
     let args = Args::parse();
 
-    // `init` only edits client configuration and exits. Handle it before the
+    // `plugin` only edits client configuration and exits. Handle it before the
     // tracing subscriber and shared state below, none of which it needs.
-    if let Some(Command::Init(init_args)) = &args.command {
+    if let Some(command) = &args.command {
+        let result = match command {
+            Command::Plugin(plugin_args) => plugin::run(plugin_args),
+            Command::Init(init_args) => plugin::run_init(init_args),
+        };
         // Report via Display and exit, rather than returning the error. The
         // default reporting for a `main` error uses Debug, which renders these
         // multi-line messages with escaped newlines.
-        if let Err(e) = init::run(init_args) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
         }
-        return Ok(());
     }
 
     // Initialize tracing
@@ -779,16 +792,132 @@ mod cli_tests {
         assert!(args.log_requests);
     }
 
+    fn plugin_args(argv: &[&str]) -> plugin::PluginArgs {
+        let args = Args::parse_from(argv);
+        match args.command {
+            Some(Command::Plugin(plugin)) => plugin,
+            other => panic!("expected the plugin subcommand, got {other:?}"),
+        }
+    }
+
+    /// The four verbs, in the names `mcp-repl plugin` uses.
     #[test]
-    fn init_defaults_to_stdio_for_every_installed_client() {
+    fn every_plugin_verb_parses() {
+        for (verb, expected) in [
+            ("install", plugin::Action::Install),
+            ("update", plugin::Action::Update),
+            ("uninstall", plugin::Action::Uninstall),
+            ("status", plugin::Action::Status),
+        ] {
+            let plugin = plugin_args(&["cratesio-mcp", "plugin", verb]);
+            assert_eq!(plugin.action, expected, "`plugin {verb}` must parse");
+        }
+    }
+
+    #[test]
+    fn plugin_defaults_to_stdio_under_the_documented_name() {
+        let plugin = plugin_args(&["cratesio-mcp", "plugin", "install"]);
+        // No default: a mutation makes the caller name a client, which is
+        // checked where the selection is resolved rather than by clap.
+        assert_eq!(plugin.provider, None);
+        assert_eq!(plugin.mode, plugin::Mode::Stdio);
+        assert_eq!(plugin.name, "cratesio-mcp");
+        assert_eq!(plugin.scope, plugin::Scope::User);
+        assert!(!plugin.dry_run);
+        assert!(!plugin.print);
+        assert!(!plugin.json);
+    }
+
+    /// The group's flags are global, so they are accepted after the verb.
+    #[test]
+    fn plugin_flags_are_accepted_after_the_verb() {
+        let plugin = plugin_args(&[
+            "cratesio-mcp",
+            "plugin",
+            "install",
+            "--provider",
+            "codex",
+            "--mode",
+            "hosted",
+            "--name",
+            "crates",
+            "--scope",
+            "project",
+            "--dry-run",
+            "--json",
+        ]);
+        assert_eq!(plugin.action, plugin::Action::Install);
+        assert_eq!(plugin.provider, Some(plugin::Selection::Codex));
+        assert_eq!(plugin.mode, plugin::Mode::Hosted);
+        assert_eq!(plugin.name, "crates");
+        assert_eq!(plugin.scope, plugin::Scope::Project);
+        assert!(plugin.dry_run);
+        assert!(plugin.json);
+    }
+
+    /// And before it, since that is where a reader of `--help` sees them.
+    #[test]
+    fn plugin_flags_are_accepted_before_the_verb() {
+        let plugin = plugin_args(&[
+            "cratesio-mcp",
+            "plugin",
+            "--provider",
+            "both",
+            "--json",
+            "status",
+        ]);
+        assert_eq!(plugin.action, plugin::Action::Status);
+        assert_eq!(plugin.provider, Some(plugin::Selection::Both));
+        assert!(plugin.json);
+    }
+
+    #[test]
+    fn plugin_rejects_an_unknown_provider() {
+        assert!(
+            Args::try_parse_from(["cratesio-mcp", "plugin", "install", "--provider", "cursor"])
+                .is_err(),
+            "an unsupported client must be rejected rather than silently ignored"
+        );
+    }
+
+    /// `all` was `init`'s word for it. The new flag takes `both`, so the old
+    /// value has to fail loudly rather than be read as something else.
+    #[test]
+    fn plugin_rejects_inits_all_value() {
+        assert!(
+            Args::try_parse_from(["cratesio-mcp", "plugin", "install", "--provider", "all"])
+                .is_err(),
+            "`all` is `init`'s name for `both` and must not parse"
+        );
+    }
+
+    #[test]
+    fn plugin_rejects_an_unknown_verb() {
+        assert!(
+            Args::try_parse_from(["cratesio-mcp", "plugin", "reinstall"]).is_err(),
+            "an unsupported verb must be rejected"
+        );
+    }
+
+    /// The group is useless without a verb, so it must not parse to one.
+    #[test]
+    fn plugin_requires_a_verb() {
+        assert!(
+            Args::try_parse_from(["cratesio-mcp", "plugin"]).is_err(),
+            "`plugin` alone must ask for a verb rather than pick one"
+        );
+    }
+
+    #[test]
+    fn init_still_parses_with_its_original_flags() {
         let args = Args::parse_from(["cratesio-mcp", "init"]);
         let Some(Command::Init(init)) = &args.command else {
-            panic!("expected the init subcommand");
+            panic!("expected the deprecated init alias");
         };
-        assert_eq!(init.client, init::ClientArg::All);
-        assert_eq!(init.mode, init::Mode::Stdio);
+        assert_eq!(init.client, plugin::ClientArg::All);
+        assert_eq!(init.mode, plugin::Mode::Stdio);
         assert_eq!(init.name, "cratesio-mcp");
-        assert_eq!(init.scope, init::Scope::User);
+        assert_eq!(init.scope, plugin::Scope::User);
         assert!(!init.dry_run);
         assert!(!init.print);
     }
@@ -809,12 +938,12 @@ mod cli_tests {
             "--dry-run",
         ]);
         let Some(Command::Init(init)) = &args.command else {
-            panic!("expected the init subcommand");
+            panic!("expected the deprecated init alias");
         };
-        assert_eq!(init.client, init::ClientArg::Codex);
-        assert_eq!(init.mode, init::Mode::Hosted);
+        assert_eq!(init.client, plugin::ClientArg::Codex);
+        assert_eq!(init.mode, plugin::Mode::Hosted);
         assert_eq!(init.name, "crates");
-        assert_eq!(init.scope, init::Scope::Project);
+        assert_eq!(init.scope, plugin::Scope::Project);
         assert!(init.dry_run);
     }
 
@@ -824,5 +953,17 @@ mod cli_tests {
             Args::try_parse_from(["cratesio-mcp", "init", "--client", "cursor"]).is_err(),
             "an unsupported client must be rejected rather than silently ignored"
         );
+    }
+
+    /// The alias is hidden, so `--help` points only at the surface that is
+    /// meant to be used.
+    #[test]
+    fn init_is_hidden_from_help_and_plugin_is_not() {
+        let listed: Vec<_> = Args::command()
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+        assert_eq!(listed, vec!["plugin"]);
     }
 }

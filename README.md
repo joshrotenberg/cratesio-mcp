@@ -19,7 +19,7 @@ Under the hood it is also a standalone, dependency-light **crates.io API client 
 A public instance is running at **https://cratesio-mcp.fly.dev/**. If you have the binary, point a client at it with:
 
 ```bash
-cratesio-mcp init --mode hosted
+cratesio-mcp plugin install --provider both --mode hosted
 ```
 
 Otherwise add it to your client config by hand:
@@ -57,50 +57,77 @@ docker run -p 3000:3000 ghcr.io/joshrotenberg/cratesio-mcp:latest
 
 ## MCP client configuration
 
-### Using `init`
+### Using `plugin`
 
-`cratesio-mcp init` registers the server with whichever supported clients it finds, by calling that client's own CLI:
+`cratesio-mcp plugin` manages this server's registration by calling each client's own CLI:
 
 ```bash
-cratesio-mcp init
+cratesio-mcp plugin install --provider both
 ```
 
-Over stdio a client needs the absolute path of the binary, and that path differs between `cargo install`, Homebrew and a source build. `init` registers the path of the running binary, so it is correct for the way you actually installed it.
+Over stdio a client needs the absolute path of the binary, and that path differs between `cargo install`, Homebrew and a source build. `install` registers the path of the running binary, so it is correct for the way you actually installed it.
+
+| Subcommand | What it does |
+|---|---|
+| `install` | Register this server with a client |
+| `update` | Re-register, picking up this executable's current path |
+| `uninstall` | Remove the registration |
+| `status` | Report whether each client has it registered |
 
 ```bash
 # Claude Code only, in the current project rather than your user config
-cratesio-mcp init --client claude --scope project
+cratesio-mcp plugin install --provider claude --scope project
 
 # Point at the hosted deployment instead of a local binary
-cratesio-mcp init --mode hosted
+cratesio-mcp plugin install --provider both --mode hosted
 
 # Register under a different name
-cratesio-mcp init --name crates
+cratesio-mcp plugin install --provider both --name crates
 
-# See the exact command without running it
-cratesio-mcp init --dry-run
+# See the exact commands without running them
+cratesio-mcp plugin install --provider both --dry-run
+
+# Where does it stand?
+cratesio-mcp plugin status
+
+# Moved the binary? Re-point the registration at where it is now
+cratesio-mcp plugin update --provider both
+
+# Take it back out
+cratesio-mcp plugin uninstall --provider both
 ```
 
 | Flag | Values | Default | Notes |
 |---|---|---|---|
-| `--client` | `claude`, `codex`, `all` | `all` | `all` configures every client whose CLI is on `PATH` and reports the rest |
+| `--provider` | `claude`, `codex`, `both` | none | required by `install`, `update` and `uninstall`; `status` and `--print` default to `both`. `both` configures every client whose CLI is on `PATH` and reports the rest |
 | `--mode` | `stdio`, `hosted` | `stdio` | `hosted` uses `--url` instead of a local binary |
 | `--name` | any | `cratesio-mcp` | name the server is registered under |
 | `--url` | any | the hosted instance | only used by `--mode hosted` |
 | `--scope` | `local`, `user`, `project` | `user` | Claude Code only; Codex has no equivalent |
-| `--dry-run` | | off | print the command, run nothing |
+| `--dry-run` | | off | print the commands, run nothing |
+| `--json` | | off | emit one JSON report instead of a line per client |
 | `--print` | | off | print config snippets, call no CLI |
 
-`init` writes nothing itself. It shells out to `claude mcp add` or `codex mcp add`, so each client stays responsible for its own config file and scope rules.
+`plugin` writes nothing itself. It shells out to `claude mcp add` / `codex mcp add` and their `remove` and `get` counterparts, so each client stays responsible for its own config file and scope rules.
+
+A mutation needs `--provider` spelled out. Changing both clients' configuration is more than should be inferred from silence, and it is how [mcp-repl](https://github.com/joshrotenberg/mcp-repl), which this surface mirrors, behaves. `install` on a name a client already has reports `unchanged` rather than failing; `update` is the verb that replaces an existing registration.
+
+`plugin status` asks the clients, because the client's own config is the only record of a registration. For a stdio registration, `claude mcp get` health-checks the server it finds, which briefly starts it.
+
+#### Deprecated: `init`
+
+`cratesio-mcp init` was the earlier name for `plugin install`. It still works, with its original `--client` flag (whose `all` value is now `--provider both`), and prints a deprecation warning. It is hidden from `--help`; use `plugin install`.
 
 ### Configuring by hand
 
-`cratesio-mcp init --print` emits the snippet for each client without touching anything:
+`cratesio-mcp plugin install --print` emits the snippet for each client without touching anything:
 
 ```bash
-cratesio-mcp init --print
-cratesio-mcp init --print --mode hosted
+cratesio-mcp plugin install --print
+cratesio-mcp plugin install --print --mode hosted
 ```
+
+`cratesio-mcp plugin uninstall --print` is the other direction: it names the entry to delete.
 
 This is the only route for **Claude Desktop**, which has no CLI. Paste the snippet into `claude_desktop_config.json`.
 
