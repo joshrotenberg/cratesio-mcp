@@ -107,54 +107,20 @@ validate_tools() {
   fi
 }
 
-validate_tool_result() {
-  local result_json
-
-  if ! result_json=$(
-    run_probe "search_crates (2026-07-28)" \
-      "$repl" --protocol 2026-07-28 --http "$endpoint" --json \
-      -e "search_crates query=tower-mcp"
-  ); then
-    echo "search_crates failed using the final lifecycle" >&2
-    return 1
-  fi
-
-  if ! jq -e '
-    (.isError // false) == false
-    and (.structuredContent.crates | type) == "array"
-    and (.structuredContent.crates | length) > 0
-    and any(.structuredContent.crates[]; .name == "tower-mcp")
-    and .structuredContent.meta.total > 0
-    and any(.content[]; .type == "text" and (.text | contains("tower-mcp")))
-  ' >/dev/null <<<"$result_json"; then
-    echo "search_crates returned an unexpected tool result" >&2
-    jq . <<<"$result_json" >&2
-    return 1
-  fi
-
-  if [[ -n "${EXPECTED_VERSION:-}" ]]; then
-    local expected_version="${EXPECTED_VERSION#v}"
-    if ! jq -e --arg expected "$expected_version" '
-      ._meta["io.modelcontextprotocol/serverInfo"].version == $expected
-    ' >/dev/null <<<"$result_json"; then
-      echo "live server version does not match release $EXPECTED_VERSION" >&2
-      jq '._meta' <<<"$result_json" >&2
-      return 1
-    fi
-  fi
-
-  jq '{
-    server: ._meta["io.modelcontextprotocol/serverInfo"],
-    matchedCrates: [.structuredContent.crates[].name],
-    total: .structuredContent.meta.total
-  }' <<<"$result_json"
-}
-
 validate_subscription_concurrency() {
   # Asserts that subscriptions/listen opens an SSE stream, that tools/list
   # completes while it is held open, and that a real search_crates call
   # returns a sane result. It prints which one failed, so this message does
   # not guess. The uptime probe runs this same script directly.
+  #
+  # This owns the tool-call assertion outright. There used to be a second one
+  # here, validate_tool_result, which made the same checks through mcp-repl;
+  # it was removed in #197. tower-mcp 0.30 adopted SEP-2243, which makes the
+  # Mcp-Name header mandatory on final-protocol tools/call, and the pinned
+  # mcp-repl 0.1.7 does not send it: the server answers 400 -32020 and 0.1.7
+  # hangs until the probe deadline. Bumping the pin would have kept a third
+  # party client on the release gate for assertions this already makes, and
+  # makes while a subscription stream is held open.
   if ! run_probe "deployment probe" node "$script_dir/validate-deployment.mjs" "$endpoint"; then
     echo "deployment validation failed; see the error above" >&2
     return 1
@@ -166,8 +132,7 @@ for attempt in $(seq 1 "$max_attempts"); do
 
   if validate_tools stable \
     && validate_tools 2026-07-28 \
-    && validate_subscription_concurrency \
-    && validate_tool_result; then
+    && validate_subscription_concurrency; then
     echo "MCP release validation passed"
     exit 0
   fi
