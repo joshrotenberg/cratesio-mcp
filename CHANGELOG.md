@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.1] - 2026-11-30
+
+### Features
+
+- **cli:** Add a --version flag ([#201](https://github.com/joshrotenberg/cratesio-mcp/pull/201))
+
+
+
 ## [0.6.0] - 2026-11-30
 
 ### Bug Fixes
