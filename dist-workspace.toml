@@ -21,3 +21,27 @@ allow-dirty = ["ci"]
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
+
+# Runner labels are pinned here rather than left to dist's defaults.
+#
+# dist 0.30.4 defaults aarch64-apple-darwin to macos-14, which GitHub retired on
+# 2026-11-02. The v0.5.0 tag was pushed on 2026-11-30, so that leg asked for a
+# label that no longer exists: it sat unassigned for 18 minutes, produced no log
+# at all, and was cancelled. That skipped `host`, which is what creates the
+# GitHub release, leaving the tag with no release, no binaries and no Homebrew
+# update (#192).
+#
+# All five targets are listed, so no release depends on a default nobody has
+# looked at. scripts/test_dist_runners.py fails if a target has no label, if a
+# label has no target, or if any label is one GitHub has retired.
+#
+# Checked against the labels GitHub serves on 2026-11-30. dist 0.34.0 picks
+# these same five by default; it is not adopted here because it also renames the
+# Homebrew tap secret from COMMITTER_TOKEN to HOMEBREW_TAP_TOKEN, which this
+# repository does not have.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+x86_64-apple-darwin = "macos-15-intel"
+x86_64-pc-windows-msvc = "windows-2022"
+x86_64-unknown-linux-gnu = "ubuntu-22.04"
