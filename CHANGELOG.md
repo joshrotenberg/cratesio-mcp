@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-11-30
+
+### Bug Fixes
+
+- **http:** Stamp the request id onto cached responses ([#200](https://github.com/joshrotenberg/cratesio-mcp/pull/200)). An HTTP client that called the same tool with the same arguments twice inside the response cache TTL got a reply carrying the earlier request's JSON-RPC id, which a client correlating replies by id cannot match. Only `tools/call` was affected, on both protocol lifecycles. The stdio transport has no response cache and was never affected.
+
+### Features
+
+- **cli:** Replace init with a plugin subcommand group ([#195](https://github.com/joshrotenberg/cratesio-mcp/pull/195)). `cratesio-mcp init` is now `cratesio-mcp plugin install`, alongside `plugin update`, `plugin uninstall` and `plugin status`. `init` keeps working as a hidden deprecated alias, so existing instructions and scripts do not break.
+
+
+
 ## [0.5.0] - 2026-11-30
 
 ### Security
