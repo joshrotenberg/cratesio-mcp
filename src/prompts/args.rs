@@ -42,6 +42,27 @@ pub fn optional<'a>(args: &'a HashMap<String, String>, name: &str) -> Option<&'a
         .filter(|value| !value.is_empty())
 }
 
+/// Assert an error is a JSON-RPC invalid-params error (-32602) whose message
+/// names each of `needles`. Shared by the per-prompt tests, so they all check
+/// the wire-level code and not just the text.
+#[cfg(test)]
+pub(crate) fn assert_invalid_params(err: &Error, needles: &[&str]) {
+    match err {
+        Error::JsonRpc(rpc) => {
+            assert_eq!(rpc.code, -32602, "expected invalid params, got {rpc:?}");
+            for needle in needles {
+                assert!(
+                    rpc.message.contains(needle),
+                    "message {:?} should name {:?}",
+                    rpc.message,
+                    needle
+                );
+            }
+        }
+        other => panic!("expected a JSON-RPC error, got {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

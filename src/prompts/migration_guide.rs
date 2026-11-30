@@ -4,20 +4,16 @@ use std::collections::HashMap;
 
 use tower_mcp::{GetPromptResult, Prompt, PromptBuilder, PromptMessage, PromptRole};
 
+use crate::prompts::args::required;
+
 pub fn build() -> Prompt {
     PromptBuilder::new("migration_guide")
         .description("Generate a migration guide for switching between two crates")
         .required_arg("from_crate", "The crate being replaced")
         .required_arg("to_crate", "The crate being adopted")
         .handler(|args: HashMap<String, String>| async move {
-            let from_crate = args
-                .get("from_crate")
-                .map(|s| s.as_str())
-                .unwrap_or("unknown");
-            let to_crate = args
-                .get("to_crate")
-                .map(|s| s.as_str())
-                .unwrap_or("unknown");
+            let from_crate = required(&args, "from_crate", "migration_guide")?;
+            let to_crate = required(&args, "to_crate", "migration_guide")?;
 
             let prompt = format!(
                 "Please generate a migration guide for switching from '{}' to '{}'.\n\n\
@@ -67,6 +63,8 @@ pub fn build() -> Prompt {
 mod tests {
     use super::*;
 
+    use crate::prompts::args::assert_invalid_params;
+
     #[tokio::test]
     async fn required_args_appear_in_text() {
         let prompt = build();
@@ -90,5 +88,61 @@ mod tests {
         let desc = result.description.unwrap();
         assert!(desc.contains("hyper"));
         assert!(desc.contains("reqwest"));
+    }
+
+    /// A declared-required argument that is absent must be refused, not
+    /// replaced with a placeholder (#181).
+    #[tokio::test]
+    async fn missing_from_crate_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("to_crate".to_string(), "clap".to_string());
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("missing from_crate must fail");
+        assert_invalid_params(&err, &["from_crate", "migration_guide"]);
+    }
+
+    /// Present but empty breaks these prompts the same way absent does.
+    #[tokio::test]
+    async fn empty_from_crate_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("from_crate".to_string(), "".to_string());
+        args.insert("to_crate".to_string(), "clap".to_string());
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("empty from_crate must fail");
+        assert_invalid_params(&err, &["from_crate"]);
+    }
+
+    /// A declared-required argument that is absent must be refused, not
+    /// replaced with a placeholder (#181).
+    #[tokio::test]
+    async fn missing_to_crate_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("from_crate".to_string(), "structopt".to_string());
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("missing to_crate must fail");
+        assert_invalid_params(&err, &["to_crate", "migration_guide"]);
+    }
+
+    /// Present but empty breaks these prompts the same way absent does.
+    #[tokio::test]
+    async fn empty_to_crate_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("from_crate".to_string(), "structopt".to_string());
+        args.insert("to_crate".to_string(), "".to_string());
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("empty to_crate must fail");
+        assert_invalid_params(&err, &["to_crate"]);
     }
 }
