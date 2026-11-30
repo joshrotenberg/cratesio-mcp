@@ -4,11 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [0.5.0] - 2026-11-30
 
+### Security
+
+- **deps:** Update openssl 0.10.75 to 0.10.82 and url 2.5.8 to 2.5.9 ([#186](https://github.com/joshrotenberg/cratesio-mcp/pull/186)). Clears nine advisories: RUSTSEC-2026-0463, -0473, -0474, -0475, -0476, -0477, -0478 and -0479 in openssl, and RUSTSEC-2026-0592 in url.
+
 ### Bug Fixes
 
-- **tools:** Bound get_dependency_tree by call count and wall clock ([#183](https://github.com/joshrotenberg/cratesio-mcp/pull/183))
-- **prompts:** Reject missing required arguments instead of using "unknown" ([#189](https://github.com/joshrotenberg/cratesio-mcp/pull/189))
-- **tools:** Declare openWorldHint on all 29 tools ([#190](https://github.com/joshrotenberg/cratesio-mcp/pull/190))
+- **tools:** Bound get_dependency_tree by call count and wall clock ([#183](https://github.com/joshrotenberg/cratesio-mcp/pull/183)). A tree that cannot be built inside the request timeout now returns a partial result marked `truncated`, with a `truncated_reason`, instead of timing out.
+- **prompts:** Reject missing required arguments instead of using "unknown" ([#189](https://github.com/joshrotenberg/cratesio-mcp/pull/189)). A prompt called without an argument it declares as required now fails with JSON-RPC `-32602` naming the argument. Callers that relied on a substituted placeholder, including the `use_case` default on `compare_crates_analysis`, will see errors where they previously got a result.
+- **tools:** Declare openWorldHint on all 29 tools ([#190](https://github.com/joshrotenberg/cratesio-mcp/pull/190)). Raises the minimum tower-mcp to 0.30, from 0.20, which library consumers will see.
 
 
 
