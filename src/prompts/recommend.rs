@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use tower_mcp::{GetPromptResult, Prompt, PromptBuilder, PromptMessage, PromptRole};
 
+use crate::prompts::args::required;
+
 pub fn build() -> Prompt {
     PromptBuilder::new("recommend_crates")
         .description("Find and evaluate crates for a given use case")
@@ -13,10 +15,7 @@ pub fn build() -> Prompt {
         )
         .optional_arg("max_results", "How many crates to evaluate (default 5)")
         .handler(|args: HashMap<String, String>| async move {
-            let use_case = args
-                .get("use_case")
-                .map(|s| s.as_str())
-                .unwrap_or("unknown");
+            let use_case = required(&args, "use_case", "recommend_crates")?;
             let max_results = args
                 .get("max_results")
                 .and_then(|s| s.parse::<u32>().ok())
@@ -66,6 +65,8 @@ pub fn build() -> Prompt {
 mod tests {
     use super::*;
 
+    use crate::prompts::args::assert_invalid_params;
+
     #[tokio::test]
     async fn required_args_appear_in_text() {
         let prompt = build();
@@ -97,5 +98,33 @@ mod tests {
         let result = prompt.get(args).await.unwrap();
         assert!(result.description.is_some());
         assert!(result.description.unwrap().contains("async HTTP client"));
+    }
+
+    /// A declared-required argument that is absent must be refused, not
+    /// replaced with a placeholder (#181).
+    #[tokio::test]
+    async fn missing_use_case_is_invalid_params() {
+        let prompt = build();
+        // No other arguments to supply: this prompt's only required
+        // argument is the one being omitted.
+        let args = HashMap::new();
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("missing use_case must fail");
+        assert_invalid_params(&err, &["use_case", "recommend_crates"]);
+    }
+
+    /// Present but empty breaks these prompts the same way absent does.
+    #[tokio::test]
+    async fn empty_use_case_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("use_case".to_string(), "".to_string());
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("empty use_case must fail");
+        assert_invalid_params(&err, &["use_case"]);
     }
 }

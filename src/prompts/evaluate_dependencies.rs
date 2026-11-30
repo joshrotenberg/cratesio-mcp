@@ -4,14 +4,16 @@ use std::collections::HashMap;
 
 use tower_mcp::{GetPromptResult, Prompt, PromptBuilder, PromptMessage, PromptRole};
 
+use crate::prompts::args::{optional, required};
+
 pub fn build() -> Prompt {
     PromptBuilder::new("evaluate_dependencies")
         .description("Evaluate a project's dependencies for health, security, and maintenance")
         .required_arg("crates", "Comma-separated list of dependency names")
         .optional_arg("use_case", "Project context (e.g. 'production web service')")
         .handler(|args: HashMap<String, String>| async move {
-            let crates = args.get("crates").map(|s| s.as_str()).unwrap_or("unknown");
-            let use_case = args.get("use_case");
+            let crates = required(&args, "crates", "evaluate_dependencies")?;
+            let use_case = optional(&args, "use_case");
 
             let mut prompt = format!(
                 "Please evaluate the following Rust dependencies: {}\n\n\
@@ -55,6 +57,8 @@ pub fn build() -> Prompt {
 mod tests {
     use super::*;
 
+    use crate::prompts::args::assert_invalid_params;
+
     #[tokio::test]
     async fn required_args_appear_in_text() {
         let prompt = build();
@@ -85,5 +89,30 @@ mod tests {
         args.insert("crates".to_string(), "serde".to_string());
         let result = prompt.get(args).await.unwrap();
         assert!(result.description.is_some());
+    }
+
+    /// A declared-required argument that is absent must be refused, not
+    /// replaced with a placeholder (#181).
+    #[tokio::test]
+    async fn missing_crates_is_invalid_params() {
+        let prompt = build();
+        // No other arguments to supply: this prompt's only required
+        // argument is the one being omitted.
+        let args = HashMap::new();
+        let err = prompt
+            .get(args)
+            .await
+            .expect_err("missing crates must fail");
+        assert_invalid_params(&err, &["crates", "evaluate_dependencies"]);
+    }
+
+    /// Present but empty breaks these prompts the same way absent does.
+    #[tokio::test]
+    async fn empty_crates_is_invalid_params() {
+        let prompt = build();
+        let mut args = HashMap::new();
+        args.insert("crates".to_string(), "".to_string());
+        let err = prompt.get(args).await.expect_err("empty crates must fail");
+        assert_invalid_params(&err, &["crates"]);
     }
 }
