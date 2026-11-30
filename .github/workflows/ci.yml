@@ -53,6 +53,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
+      # The binary target has tests of its own (the CLI argument tests, and
+      # anything added to a module of main.rs). Without this they never run.
+      - run: cargo test --bins
       - run: cargo test --test mcp_integration
       - run: cargo test --doc
 
