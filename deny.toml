@@ -2,7 +2,26 @@
 all-features = true
 
 [advisories]
-ignore = []
+# Unmaintained crates are reported across the whole graph by default, which
+# fails the gate on crates nothing here chooses. "workspace" narrows the check
+# to crates this repo depends on directly: a dependency we picked going
+# unmaintained still fails, while one that arrives several levels down does not.
+# That is what takes RUSTSEC-2026-0441 (pin-utils, archived upstream after
+# 0.1.1, reached only through hyper) off this gate without an ignore entry that
+# would also hide a future pin-utils vulnerability.
+unmaintained = "workspace"
+ignore = [
+    # RUSTSEC-2026-0543: chrono is unmaintained and the advisory says there is
+    # no safe upgrade. It does not come off this list by updating, and it is not
+    # ours alone to drop: it is a direct dependency here AND arrives through
+    # schemars and tower-mcp, so removing our own use would leave it in the
+    # graph and the gate red. Not a vulnerability.
+    #
+    # Revisit when schemars and tower-mcp move off chrono, at which point this
+    # crate can move to jiff or time and the entry can go. Remove this entry if
+    # the advisory is ever upgraded to a vulnerability.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 allow = [
