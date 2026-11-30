@@ -17,6 +17,7 @@ import {
   finalMeta,
   post as postTo,
 } from './lib/final-protocol.mjs';
+import { validateToolCall } from './lib/tool-call.mjs';
 
 const post = (method, body, init = {}, name) =>
   postTo(endpoint, method, body, init, name);
@@ -71,97 +72,6 @@ async function openSubscription() {
   }
 
   return controller;
-}
-
-/**
- * Make a real `tools/call` and assert on the result.
- *
- * This is the check #161 names as the one that must not be lost when the
- * uptime probe drops `mcp-repl`: it is the only one that exercises the
- * outbound crates.io client, the rate limiter and the cache, and that surface
- * can break with no deploy at all. The assertions mirror
- * `validate_tool_result` in `validate-release.sh` so nothing is weakened by
- * moving off the REPL.
- */
-async function validateToolCall() {
-  const res = await post(
-    'tools/call',
-    {
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: {
-        name: 'search_crates',
-        arguments: { query: 'tower-mcp' },
-        ...finalMeta(),
-      },
-    },
-    {},
-    'search_crates',
-  );
-
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(
-      `tools/call returned HTTP ${res.status}: ${text.slice(0, 300)}`,
-    );
-  }
-
-  let result;
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed.error) {
-      throw new Error(`tools/call returned ${JSON.stringify(parsed.error)}`);
-    }
-    result = parsed.result;
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      throw new Error(`tools/call returned non-JSON: ${text.slice(0, 300)}`);
-    }
-    throw error;
-  }
-
-  const structured = result?.structuredContent ?? {};
-  const crates = structured.crates;
-  const failures = [];
-
-  if (result?.isError) failures.push('isError was true');
-  if (!Array.isArray(crates)) {
-    failures.push('structuredContent.crates was not an array');
-  } else {
-    if (crates.length === 0) failures.push('structuredContent.crates was empty');
-    if (!crates.some((c) => c?.name === 'tower-mcp')) {
-      failures.push('structuredContent.crates did not include tower-mcp');
-    }
-  }
-  if (!(structured.meta?.total > 0)) {
-    failures.push('structuredContent.meta.total was not greater than zero');
-  }
-  if (
-    !(result?.content ?? []).some(
-      (part) => part?.type === 'text' && (part.text ?? '').includes('tower-mcp'),
-    )
-  ) {
-    failures.push('no text content part mentioned tower-mcp');
-  }
-
-  // Release validation pins the deployed version; the uptime probe leaves
-  // EXPECTED_VERSION unset, since it checks that the server works rather than
-  // that it matches a particular tag.
-  const expected = (process.env.EXPECTED_VERSION ?? '').replace(/^v/, '');
-  const reported =
-    result?._meta?.['io.modelcontextprotocol/serverInfo']?.version;
-  if (expected && reported !== expected) {
-    failures.push(
-      `server reported version ${reported ?? '(none)'}, expected ${expected}`,
-    );
-  }
-
-  if (failures.length > 0) {
-    throw new Error(`search_crates returned an unexpected tool result:\n  ${failures.join('\n  ')}`);
-  }
-
-  return { crateCount: crates.length, version: reported };
 }
 
 const moduleSpecifier =
@@ -238,7 +148,7 @@ try {
   result = await validateConcurrentListTools();
   // Run the real tool call while the stream is still held open, so this also
   // covers a request path competing with a live subscription.
-  toolCall = await validateToolCall();
+  toolCall = await validateToolCall(endpoint);
 } finally {
   subscription.abort();
 }
