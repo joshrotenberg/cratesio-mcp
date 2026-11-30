@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-11-30
+
+### Bug Fixes
+
+- **tools:** Bound get_dependency_tree by call count and wall clock ([#183](https://github.com/joshrotenberg/cratesio-mcp/pull/183))
+- **prompts:** Reject missing required arguments instead of using "unknown" ([#189](https://github.com/joshrotenberg/cratesio-mcp/pull/189))
+- **tools:** Declare openWorldHint on all 29 tools ([#190](https://github.com/joshrotenberg/cratesio-mcp/pull/190))
+
+
+
 ## [0.4.4] - 2026-11-03
 
 ### Bug Fixes
