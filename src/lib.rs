@@ -18,6 +18,8 @@ pub mod docs;
 #[cfg(feature = "mcp")]
 pub mod deps_cache;
 #[cfg(feature = "mcp")]
+pub mod middleware;
+#[cfg(feature = "mcp")]
 pub mod prompts;
 #[cfg(feature = "mcp")]
 pub mod resources;
