@@ -81,9 +81,18 @@ if mode == "hang_once":
     marker.touch()
 if mode == "resist_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    # The child inherits the ignored signal and the timeout process group.
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    record(child_pid=child.pid)
+    # The child inherits the ignored signal and the timeout process group, but
+    # NOT this process's stdout/stderr. Those are pipes the test reads with
+    # communicate(), which returns only at EOF on both: a grandchild holding
+    # them open blocks the test for its whole sleep even after the script has
+    # exited, whatever the script did about killing it. Keep the descendant's
+    # stdio off those pipes so the test measures the kill, not pipe lifetime.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # child_pgid says whether the descendant is still in the group GNU timeout
+    # signals. timeout runs the command in its own group and signals the whole
+    # group, so a descendant that left it would never be reached.
+    record(child_pid=child.pid, child_pgid=os.getpgid(child.pid))
 if mode in ("hang", "resist_term"):
     time.sleep(60)
 elif mode == "fail":
@@ -96,6 +105,25 @@ elif phase.startswith("search_crates"):
 else:
     print("Deployment validation passed (offline fixture)")
 '''
+
+
+def describe_process(pid):
+    """Best-effort snapshot of a process, for a failure message only.
+
+    This test only reproduces on CI, so a failure has to carry enough state to
+    tell a process-group problem (pgrp outside the group timeout signalled) from
+    a signal-delivery one (still R/S inside it) without another run.
+    """
+    try:
+        # /proc/pid/stat after the comm field: state, ppid, pgrp, session, ...
+        after_comm = Path(f"/proc/{pid}/stat").read_text().split(")", 1)[1].split()
+        return f"state={after_comm[0]} ppid={after_comm[1]} pgrp={after_comm[2]}"
+    except (OSError, IndexError):
+        pass
+    try:
+        return f"no /proc; pgid={os.getpgid(pid)}"
+    except OSError:
+        return "gone before it could be described"
 
 
 class ReleaseValidationTests(unittest.TestCase):
@@ -214,7 +242,8 @@ class ReleaseValidationTests(unittest.TestCase):
         self.assertLess(elapsed, 10)
         hanging = [call for call in self.calls() if "child_pid" in call]
         self.assertEqual(len(hanging), 1)
-        for pid in (hanging[0]["pid"], hanging[0]["child_pid"]):
+        for role, pid in (("command", hanging[0]["pid"]),
+                          ("descendant", hanging[0]["child_pid"])):
             # A killed grandchild can briefly remain a zombie until PID 1 reaps
             # it on Linux; zombies cannot run or hold the command's output pipe.
             for _ in range(20):
@@ -230,7 +259,10 @@ class ReleaseValidationTests(unittest.TestCase):
                     pass
                 time.sleep(0.05)
             else:
-                self.fail(f"Subprocess {pid} survived timeout")
+                self.fail(
+                    f"{role} {pid} survived timeout: {describe_process(pid)}; "
+                    f"recorded={hanging[0]}; test_pgid={os.getpgrp()}"
+                )
 
     def test_nonzero_subprocess_exit_is_a_failure_not_a_timeout(self):
         self.config.update(phase=PHASES[-1], mode="fail")

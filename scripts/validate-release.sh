@@ -29,14 +29,40 @@ run_probe() {
   shift
   local status
 
-  # Keep stdout clean for the callers that capture JSON. Without --foreground,
-  # timeout also signals the process group; --kill-after bounds TERM-resistant
-  # clients. The job timeout remains a final guard, not the retry mechanism.
+  # Keep stdout clean for the callers that capture JSON. --kill-after bounds
+  # TERM-resistant clients. The job timeout remains a final guard, not the
+  # retry mechanism.
+  #
+  # Do not rely on timeout to reach the command's descendants. Without
+  # --foreground it makes itself a process-group leader and is documented to
+  # signal that group, but on the GitHub runners it demonstrably signals only
+  # the monitored child (#185): a TERM-resistant client's children were left
+  # alive, state S and reparented to init, still inside the group timeout was
+  # supposed to have signalled. Those strays also hold the stdout pipe that the
+  # callers read with $(...), so they can hang validation long after it gave up.
+  #
+  # Run timeout as a background job instead and sweep its process group once it
+  # returns. set -m is what makes that group knowable: bash then puts the job in
+  # its own group and sets that group's id to the job's pid before exec, so the
+  # group is exactly $! with no lookup. Asking ps instead races timeout's own
+  # setpgid and loses, reporting this shell's group, which would either skip the
+  # sweep or aim it at ourselves. timeout's setpgid is a no-op afterwards, since
+  # the job is already a group leader.
   echo "Validating $phase (timeout ${command_timeout}s)" >&2
-  if "$timeout_bin" --kill-after=5s "${command_timeout}s" "$@"; then
-    return 0
+  set -m
+  "$timeout_bin" --kill-after=5s "${command_timeout}s" "$@" &
+  local probe_pid=$!
+  set +m
+  if wait "$probe_pid"; then
+    status=0
   else
     status=$?
+  fi
+  # SIGKILL because anything still in the group has already outlived timeout's
+  # own TERM and its grace period. Negative pid means the group.
+  kill -KILL -- "-$probe_pid" 2>/dev/null || true
+  if (( status == 0 )); then
+    return 0
   fi
 
   case "$status" in
