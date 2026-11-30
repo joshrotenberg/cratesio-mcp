@@ -17,7 +17,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -B -m unittest discover -s scripts -p 'test_validate_release.py' -v
+      # Glob rather than one filename, so a new scripts/test_*.py is picked up
+      # without touching this workflow. Matches what the test files document.
+      - run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       # Fixture servers only, no network and no npm install: the deployment
       # probe's final-protocol assertion is the part that shipped wrong in #191.
       - run: node --test scripts/test-validate-deployment.mjs
