@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request};
+use cratesio_mcp::middleware::{response_cache, response_cache_stack};
 use cratesio_mcp::{prompts, resources, state::AppState, tools};
 use serde_json::json;
+use tower::ServiceBuilder;
 use tower::ServiceExt;
 use tower_mcp::{
     HttpTransport, McpRouter, TestClient,
@@ -1621,4 +1623,110 @@ async fn tool_get_alternatives() {
     assert!(text.contains("Alternatives to `tower-mcp`"));
     assert!(text.contains("axum-mcp"));
     assert!(text.contains("*(target)*"));
+}
+
+// ── Response cache correlation (#199) ──────────────────────────────────────
+
+/// Builds the HTTP app the way `main.rs` does, optionally without the repair.
+///
+/// The `with_repair` arm calls `response_cache_stack`, the same function the
+/// binary calls, so this cannot drift from what ships. The other arm applies
+/// the bare cache to pin the defect itself.
+fn cached_app(router: McpRouter, with_repair: bool) -> axum::Router {
+    let ttl = std::time::Duration::from_secs(60);
+    let transport = HttpTransport::new(router)
+        .disable_origin_validation()
+        .auto_reinitialize_sessions(true);
+    if with_repair {
+        transport
+            .layer(
+                ServiceBuilder::new()
+                    .layer(response_cache_stack(64, ttl))
+                    .into_inner(),
+            )
+            .into_router()
+    } else {
+        transport
+            .layer(
+                ServiceBuilder::new()
+                    .layer(response_cache(64, ttl))
+                    .into_inner(),
+            )
+            .into_router()
+    }
+}
+
+async fn call_search(app: &axum::Router, id: serde_json::Value) -> serde_json::Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "search_crates", "arguments": {"query": "mcp"}},
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert!(
+        response.status().is_success(),
+        "status {}",
+        response.status()
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The upstream is mounted `expect(1)`: a second call reaching crates.io
+/// would fail the mock, so these tests also prove the cache really hit.
+async fn mount_search_once(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SEARCH_JSON, "application/json"))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn cached_tool_calls_answer_the_id_that_asked() {
+    let server = MockServer::start().await;
+    mount_search_once(&server).await;
+    let app = cached_app(test_router(test_state(&server)), true);
+
+    let first = call_search(&app, json!(1)).await;
+    let second = call_search(&app, json!(99)).await;
+    let third = call_search(&app, json!("abc")).await;
+
+    assert_eq!(first["id"], json!(1));
+    assert_eq!(second["id"], json!(99), "a cache hit must not replay id 1");
+    assert_eq!(third["id"], json!("abc"), "string ids too");
+
+    // Same answer to all three, which is the point of the cache.
+    assert_eq!(first["result"], second["result"]);
+    assert_eq!(second["result"], third["result"]);
+}
+
+/// Pins the defect, so the repair cannot be removed quietly.
+///
+/// If tower-resilience ever stops storing the correlation id, this test fails
+/// and `RestoreRequestIdLayer` can go. Without it, a green suite would say
+/// nothing about whether the repair is still needed.
+#[tokio::test]
+async fn without_the_repair_a_cache_hit_replays_the_first_id() {
+    let server = MockServer::start().await;
+    mount_search_once(&server).await;
+    let app = cached_app(test_router(test_state(&server)), false);
+
+    let first = call_search(&app, json!(1)).await;
+    let second = call_search(&app, json!(99)).await;
+
+    assert_eq!(first["id"], json!(1));
+    assert_eq!(second["id"], json!(1), "this is the bug reported in #199");
 }
