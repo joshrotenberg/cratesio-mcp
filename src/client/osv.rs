@@ -176,7 +176,7 @@ impl OsvClient {
         let resp = self.http.post(&url).json(body).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            let message = resp.text().await.unwrap_or_default();
+            let message = super::error_body_text(resp).await;
             return Err(OsvError::Api {
                 status: status.as_u16(),
                 message,
@@ -324,5 +324,24 @@ mod tests {
         let resp = client.query_package_any("some-crate").await.unwrap();
 
         assert!(resp.vulns.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_error_body_is_capped() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/query"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        match client.query_package_any("serde").await.unwrap_err() {
+            OsvError::Api { message, .. } => {
+                assert!(message.len() <= crate::client::MAX_ERROR_BODY_BYTES + 32);
+                assert!(message.ends_with("(truncated)"));
+            }
+            other => panic!("expected Api, got {other}"),
+        }
     }
 }

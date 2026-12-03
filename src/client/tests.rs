@@ -2225,3 +2225,43 @@ async fn version_build_metadata_reaches_the_server() {
         "readme"
     );
 }
+
+#[tokio::test]
+async fn api_error_body_is_capped() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates/serde"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(1024 * 1024)))
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    match client.get_crate("serde").await.unwrap_err() {
+        Error::Api { status, message } => {
+            assert_eq!(status, 400);
+            assert!(
+                message.len() <= super::MAX_ERROR_BODY_BYTES + 32,
+                "{}",
+                message.len()
+            );
+            assert!(message.ends_with("(truncated)"));
+        }
+        other => panic!("expected Api, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn short_api_error_body_is_kept_whole() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates/serde"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    match client.get_crate("serde").await.unwrap_err() {
+        Error::Api { message, .. } => assert_eq!(message, "bad request"),
+        other => panic!("expected Api, got {other:?}"),
+    }
+}

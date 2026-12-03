@@ -44,6 +44,45 @@ pub use validate::InvalidInput;
 /// memory use from an oversized or malicious response.
 const MAX_TEXT_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Maximum size in bytes of an upstream error body kept for an error message.
+/// An error page can be arbitrarily large, and its text ends up in the tool
+/// result the caller sees.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+/// Read at most `limit` bytes of a response body.
+///
+/// Returns the bytes read and whether the body had more, without buffering
+/// the rest of it.
+pub(crate) async fn read_prefix(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let room = limit - buf.len();
+        if chunk.len() > room {
+            buf.extend_from_slice(&chunk[..room]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, false))
+}
+
+/// The text of an upstream error body, capped at [`MAX_ERROR_BODY_BYTES`].
+pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
+    match read_prefix(resp, MAX_ERROR_BODY_BYTES).await {
+        Ok((bytes, truncated)) => {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                text.push_str("… (truncated)");
+            }
+            text
+        }
+        Err(_) => String::new(),
+    }
+}
+
 // ── Auth ────────────────────────────────────────────────────────────────────
 
 /// Authentication credentials for the crates.io API.
@@ -250,7 +289,7 @@ impl CratesIoClient {
         } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             Err(Error::RateLimited)
         } else {
-            let text = resp.text().await.unwrap_or_default();
+            let text = error_body_text(resp).await;
             Err(Error::Api {
                 status: status.as_u16(),
                 message: text,
