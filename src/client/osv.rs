@@ -109,7 +109,44 @@ struct OsvQueryRequest<'a> {
     package: OsvPackageQuery<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
 }
+
+#[derive(Serialize)]
+struct OsvBatchRequest<'a> {
+    queries: Vec<OsvQueryRequest<'a>>,
+}
+
+// ── Batch response (ids only) ──────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct OsvBatchResponse {
+    #[serde(default)]
+    results: Vec<OsvBatchResult>,
+}
+
+#[derive(Deserialize)]
+struct OsvBatchResult {
+    #[serde(default)]
+    vulns: Vec<OsvVulnId>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OsvVulnId {
+    id: String,
+}
+
+/// Most queries OSV accepts in one `POST /v1/querybatch`.
+const MAX_BATCH_QUERIES: usize = 1000;
+
+/// Most follow-up rounds for queries whose results span several pages.
+///
+/// OSV pages a query's results at 1000 vulnerabilities, so one round is
+/// already far beyond any crate on record; this only bounds a server that
+/// keeps returning tokens.
+const MAX_PAGE_ROUNDS: usize = 10;
 
 #[derive(Serialize)]
 struct OsvPackageQuery<'a> {
@@ -173,6 +210,7 @@ impl OsvClient {
                 ecosystem: "crates.io",
             },
             version: Some(version),
+            page_token: None,
         };
         self.post_query(&body).await
     }
@@ -186,14 +224,123 @@ impl OsvClient {
                 ecosystem: "crates.io",
             },
             version: None,
+            page_token: None,
         };
         self.post_query(&body).await
     }
 
+    /// Query OSV for all known vulnerabilities of several packages (any
+    /// version) at once.
+    ///
+    /// Returns one list per name, in the order given. Uses
+    /// `POST /v1/querybatch`, which reports only advisory ids, then fetches
+    /// each distinct id once with `GET /v1/vulns/{id}`. Auditing a crate with
+    /// N dependencies therefore costs one request per 1000 names plus one per
+    /// distinct advisory found, instead of N requests.
+    ///
+    /// Every name is validated first; an invalid one returns
+    /// [`OsvError::InvalidInput`] without making any request.
+    pub async fn query_packages_any(
+        &self,
+        names: &[&str],
+    ) -> Result<Vec<Vec<OsvVulnerability>>, OsvError> {
+        for name in names {
+            super::validate::validate_crate_name(name)?;
+        }
+
+        let mut ids_per_name: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+        for (chunk_index, chunk) in names.chunks(MAX_BATCH_QUERIES).enumerate() {
+            let offset = chunk_index * MAX_BATCH_QUERIES;
+            // (index into `names`, page token) for queries still to be sent.
+            let mut pending: Vec<(usize, Option<String>)> =
+                (0..chunk.len()).map(|i| (offset + i, None)).collect();
+            let mut rounds = 0;
+            while !pending.is_empty() && rounds < MAX_PAGE_ROUNDS {
+                rounds += 1;
+                let request = OsvBatchRequest {
+                    queries: pending
+                        .iter()
+                        .map(|(i, token)| OsvQueryRequest {
+                            package: OsvPackageQuery {
+                                name: names[*i],
+                                ecosystem: "crates.io",
+                            },
+                            version: None,
+                            page_token: token.clone(),
+                        })
+                        .collect(),
+                };
+                let response: OsvBatchResponse = self.post_json("querybatch", &request).await?;
+                if response.results.len() != pending.len() {
+                    return Err(OsvError::Api {
+                        status: 200,
+                        message: format!(
+                            "querybatch returned {} results for {} queries",
+                            response.results.len(),
+                            pending.len()
+                        ),
+                    });
+                }
+                let mut next = Vec::new();
+                for ((i, _), result) in pending.iter().zip(response.results) {
+                    ids_per_name[*i].extend(result.vulns.into_iter().map(|v| v.id));
+                    if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
+                        next.push((*i, Some(token)));
+                    }
+                }
+                pending = next;
+            }
+        }
+
+        // Fetch each distinct advisory once, in first-seen order.
+        let mut details: std::collections::HashMap<String, OsvVulnerability> =
+            std::collections::HashMap::new();
+        for id in ids_per_name.iter().flatten() {
+            if !details.contains_key(id) {
+                let vuln = self.get_vuln(id).await?;
+                details.insert(id.clone(), vuln);
+            }
+        }
+
+        Ok(ids_per_name
+            .into_iter()
+            .map(|ids| {
+                let mut seen = std::collections::HashSet::new();
+                ids.into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .filter_map(|id| details.get(&id).cloned())
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Fetch one advisory by id with `GET /v1/vulns/{id}`.
+    pub async fn get_vuln(&self, id: &str) -> Result<OsvVulnerability, OsvError> {
+        let segment = super::validate::path_segment("advisory id", id)?;
+        let url = format!("{}/vulns/{}", self.base_url, segment);
+        self.throttle.wait().await;
+        let resp = self.http.get(&url).send().await?;
+        Self::read_json(resp).await
+    }
+
     async fn post_query(&self, body: &OsvQueryRequest<'_>) -> Result<OsvQueryResponse, OsvError> {
-        let url = format!("{}/query", self.base_url);
+        self.post_json("query", body).await
+    }
+
+    async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        body: &B,
+    ) -> Result<T, OsvError> {
+        let url = format!("{}/{}", self.base_url, endpoint);
         self.throttle.wait().await;
         let resp = self.http.post(&url).json(body).send().await?;
+        Self::read_json(resp).await
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+    ) -> Result<T, OsvError> {
         let status = resp.status();
         if !status.is_success() {
             let message = super::error_body_text(resp).await;
@@ -387,6 +534,141 @@ mod tests {
         }
         assert!(matches!(
             client.query_package("serde", "../../x").await,
+            Err(OsvError::InvalidInput(_))
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_query_maps_results_back_to_names() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [
+                    {"package": {"name": "a", "ecosystem": "crates.io"}},
+                    {"package": {"name": "b", "ecosystem": "crates.io"}},
+                    {"package": {"name": "c", "ecosystem": "crates.io"}}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"vulns": [{"id": "RUSTSEC-1"}, {"id": "RUSTSEC-2"}]},
+                    {},
+                    {"vulns": [{"id": "RUSTSEC-2"}]}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for id in ["RUSTSEC-1", "RUSTSEC-2"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/vulns/{id}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": id })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = test_client(&server.uri()).with_min_interval(Duration::ZERO);
+        let results = client.query_packages_any(&["a", "b", "c"]).await.unwrap();
+
+        let ids: Vec<Vec<&str>> = results
+            .iter()
+            .map(|v| v.iter().map(|x| x.id.as_str()).collect())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![vec!["RUSTSEC-1", "RUSTSEC-2"], vec![], vec!["RUSTSEC-2"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_query_follows_page_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [
+                    {"package": {"name": "a", "ecosystem": "crates.io"}},
+                    {"package": {"name": "b", "ecosystem": "crates.io"}}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"vulns": [{"id": "X-1"}], "next_page_token": "tok"},
+                    {}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .and(body_json(serde_json::json!({
+                "queries": [
+                    {"package": {"name": "a", "ecosystem": "crates.io"}, "page_token": "tok"}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"vulns": [{"id": "X-2"}]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for id in ["X-1", "X-2"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/vulns/{id}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": id })),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let client = test_client(&server.uri()).with_min_interval(Duration::ZERO);
+        let results = client.query_packages_any(&["a", "b"]).await.unwrap();
+        assert_eq!(results[0].len(), 2);
+        assert!(results[1].is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_query_rejects_a_short_result_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [{}] })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri()).with_min_interval(Duration::ZERO);
+        assert!(matches!(
+            client.query_packages_any(&["a", "b"]).await,
+            Err(OsvError::Api { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_query_validates_every_name_first() {
+        let server = MockServer::start().await;
+        let client = test_client(&server.uri());
+        assert!(matches!(
+            client.query_packages_any(&["serde", "../x"]).await,
+            Err(OsvError::InvalidInput(_))
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn advisory_ids_are_encoded_into_the_path() {
+        let server = MockServer::start().await;
+        let client = test_client(&server.uri());
+        assert!(matches!(
+            client.get_vuln("..").await,
             Err(OsvError::InvalidInput(_))
         ));
         assert_eq!(server.received_requests().await.unwrap().len(), 0);

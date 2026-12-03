@@ -1389,10 +1389,21 @@ async fn tool_audit_dependencies_clean() {
         .mount(&crates_server)
         .await;
 
-    // Mount OSV query mock (no vulns for any package)
+    // Mount OSV batch mock: one empty result per query, for any number of
+    // dependencies.
+    struct NoVulns;
+    impl wiremock::Respond for NoVulns {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let n = body["queries"].as_array().unwrap().len();
+            let results: Vec<_> = (0..n).map(|_| json!({})).collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "results": results }))
+        }
+    }
     Mock::given(method("POST"))
-        .and(path("/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vulns": []})))
+        .and(path("/querybatch"))
+        .respond_with(NoVulns)
+        .expect(1)
         .mount(&osv_server)
         .await;
 
