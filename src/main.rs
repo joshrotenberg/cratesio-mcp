@@ -59,6 +59,21 @@ struct Args {
     #[arg(long, default_value = "1000")]
     rate_limit_ms: u64,
 
+    /// Minimum interval between docs.rs requests (in milliseconds), shared by
+    /// all sessions. 0 disables pacing.
+    #[arg(long, default_value = "500")]
+    docs_rs_rate_limit_ms: u64,
+
+    /// Minimum interval between OSV.dev requests (in milliseconds), shared by
+    /// all sessions. 0 disables pacing.
+    #[arg(long, default_value = "100")]
+    osv_rate_limit_ms: u64,
+
+    /// Minimum interval between raw GitHub requests made while looking for a
+    /// changelog (in milliseconds), shared by all sessions. 0 disables pacing.
+    #[arg(long, default_value = "100")]
+    github_rate_limit_ms: u64,
+
     /// Log level
     #[arg(short, long, default_value = "info")]
     log_level: String,
@@ -169,6 +184,9 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
         transport = ?args.transport,
         max_concurrent = args.max_concurrent,
         rate_limit_ms = args.rate_limit_ms,
+        docs_rs_rate_limit_ms = args.docs_rs_rate_limit_ms,
+        osv_rate_limit_ms = args.osv_rate_limit_ms,
+        github_rate_limit_ms = args.github_rate_limit_ms,
         "Starting cratesio-mcp server"
     );
 
@@ -188,7 +206,12 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             deps_cache_ttl,
             tool_budget,
         )
-        .map_err(|e| format!("Failed to create state: {}", e))?,
+        .map_err(|e| format!("Failed to create state: {}", e))?
+        .with_upstream_intervals(
+            Duration::from_millis(args.docs_rs_rate_limit_ms),
+            Duration::from_millis(args.osv_rate_limit_ms),
+            Duration::from_millis(args.github_rate_limit_ms),
+        ),
     );
 
     // Build all tools

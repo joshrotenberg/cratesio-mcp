@@ -7,6 +7,7 @@ pub mod docsrs;
 pub mod error;
 pub mod osv;
 pub mod query;
+pub mod throttle;
 pub mod types;
 pub mod validate;
 pub(crate) mod wire;
@@ -27,16 +28,14 @@ mod versions;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::Mutex;
-use tokio::time::Instant;
 
 pub use error::Error;
 pub use query::{CratesQuery, CratesQueryBuilder, Sort};
+pub use throttle::Throttle;
 pub use types::*;
 pub use validate::InvalidInput;
 
@@ -133,8 +132,9 @@ pub struct CratesIoClient {
     base_url: String,
     /// Base URL for fetching raw GitHub content (default: `https://raw.githubusercontent.com`).
     pub(crate) github_raw_base_url: String,
-    rate_limit: Duration,
-    last_request: Arc<Mutex<Option<Instant>>>,
+    throttle: Throttle,
+    /// Paces raw GitHub requests made by `fetch_changelog`.
+    pub(crate) github_throttle: Throttle,
     auth: Option<Auth>,
     max_retries: u32,
     initial_backoff: Duration,
@@ -161,8 +161,8 @@ impl CratesIoClient {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             github_raw_base_url: "https://raw.githubusercontent.com".to_string(),
-            rate_limit,
-            last_request: Arc::new(Mutex::new(None)),
+            throttle: Throttle::new(rate_limit),
+            github_throttle: Throttle::new(throttle::DEFAULT_GITHUB_RAW_INTERVAL),
             auth: None,
             max_retries: 3,
             initial_backoff: Duration::from_millis(500),
@@ -191,6 +191,16 @@ impl CratesIoClient {
         self
     }
 
+    /// Set the minimum interval between raw GitHub requests made while
+    /// looking for a changelog (default
+    /// [`DEFAULT_GITHUB_RAW_INTERVAL`](throttle::DEFAULT_GITHUB_RAW_INTERVAL)).
+    ///
+    /// Returns `self` for builder-style chaining.
+    pub fn with_github_min_interval(mut self, interval: Duration) -> Self {
+        self.github_throttle = Throttle::new(interval);
+        self
+    }
+
     /// Enable authentication with an API token.
     ///
     /// Returns `self` for builder-style chaining.
@@ -213,14 +223,7 @@ impl CratesIoClient {
 
     /// Enforce rate limiting between requests.
     pub(crate) async fn throttle(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(last_time) = *last {
-            let elapsed = last_time.elapsed();
-            if elapsed < self.rate_limit {
-                tokio::time::sleep(self.rate_limit - elapsed).await;
-            }
-        }
-        *last = Some(Instant::now());
+        self.throttle.wait().await;
     }
 
     /// Compute the capped exponential backoff for a given attempt number.

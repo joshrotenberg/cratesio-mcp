@@ -112,6 +112,7 @@ fn decode_body(name: &str, bytes: &[u8], limit: u64) -> Result<Vec<u8>, DocsRsEr
 pub struct DocsRsClient {
     http: reqwest::Client,
     base_url: String,
+    throttle: super::Throttle,
 }
 
 impl DocsRsClient {
@@ -133,7 +134,18 @@ impl DocsRsClient {
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
+            throttle: super::Throttle::new(super::throttle::DEFAULT_DOCS_RS_INTERVAL),
         })
+    }
+
+    /// Set the minimum interval between docs.rs requests (default
+    /// [`DEFAULT_DOCS_RS_INTERVAL`](super::throttle::DEFAULT_DOCS_RS_INTERVAL)).
+    ///
+    /// The interval is shared by every caller of this client. Zero disables
+    /// pacing.
+    pub fn with_min_interval(mut self, interval: Duration) -> Self {
+        self.throttle = super::Throttle::new(interval);
+        self
     }
 
     /// Fetch the rustdoc JSON for a crate version.
@@ -148,6 +160,7 @@ impl DocsRsClient {
             "{}/crate/{}/{}/json.gz",
             self.base_url, name, encoded_version
         );
+        self.throttle.wait().await;
         let resp = self.http.get(&url).send().await?;
 
         let status = resp.status();
@@ -531,5 +544,25 @@ mod tests {
             );
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn requests_are_paced_by_the_min_interval() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let interval = Duration::from_millis(60);
+        let client = DocsRsClient::with_base_url("test", Duration::from_secs(30), &server.uri())
+            .unwrap()
+            .with_min_interval(interval);
+
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            let _ = client.fetch_rustdoc("serde", "1.0.0").await;
+        }
+        assert!(start.elapsed() >= interval * 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 }

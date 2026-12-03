@@ -161,41 +161,27 @@ pub fn build(state: Arc<AppState>) -> Tool {
                     .collect();
 
                 let deps_checked = deps_to_check.len();
-                let mut findings = Vec::new();
 
-                // Check the crate itself
-                let self_resp = state
+                // The crate itself first, then each dependency, in one batch.
+                let names: Vec<&str> = std::iter::once(input.name.as_str())
+                    .chain(deps_to_check.iter().map(|d| d.crate_id.as_str()))
+                    .collect();
+                let results = state
                     .osv_client
-                    .query_package_any(&input.name)
+                    .query_packages_any(&names)
                     .await
                     .tool_context("OSV.dev API error")?;
 
-                if let Some(vulns) = self_resp.vulns {
-                    for vuln in vulns {
-                        findings.push(Finding {
-                            dep_name: input.name.clone(),
+                let findings: Vec<Finding> = names
+                    .iter()
+                    .zip(results)
+                    .flat_map(|(name, vulns)| {
+                        vulns.into_iter().map(move |vuln| Finding {
+                            dep_name: (*name).to_string(),
                             vuln,
-                        });
-                    }
-                }
-
-                // Check each dependency
-                for dep in &deps_to_check {
-                    let resp = state
-                        .osv_client
-                        .query_package_any(&dep.crate_id)
-                        .await
-                        .tool_context("OSV.dev API error")?;
-
-                    if let Some(vulns) = resp.vulns {
-                        for vuln in vulns {
-                            findings.push(Finding {
-                                dep_name: dep.crate_id.clone(),
-                                vuln,
-                            });
-                        }
-                    }
-                }
+                        })
+                    })
+                    .collect();
 
                 let output = format_findings(&input.name, version, &findings, deps_checked);
                 let result = AuditOutput {
@@ -242,6 +228,19 @@ mod tests {
         })
     }
 
+    /// Answers a `querybatch` with one empty result per query, so it fits
+    /// any number of dependencies.
+    struct NoVulns;
+
+    impl wiremock::Respond for NoVulns {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let n = body["queries"].as_array().unwrap().len();
+            let results: Vec<_> = (0..n).map(|_| serde_json::json!({})).collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results }))
+        }
+    }
+
     #[tokio::test]
     async fn audit_vulnerability_found() {
         let crates_server = MockServer::start().await;
@@ -272,16 +271,24 @@ mod tests {
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/query"))
+            .and(path("/querybatch"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "vulns": [
-                    {
-                        "id": "RUSTSEC-2024-0001",
-                        "summary": "Use-after-free in vuln-crate",
-                        "references": [{"type": "ADVISORY", "url": "https://rustsec.org/advisories/RUSTSEC-2024-0001.html"}]
-                    }
+                "results": [
+                    {"vulns": [{"id": "RUSTSEC-2024-0001", "modified": "2026-01-01T00:00:00Z"}]}
                 ]
             })))
+            .expect(1)
+            .mount(&osv_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/vulns/RUSTSEC-2024-0001"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "RUSTSEC-2024-0001",
+                "summary": "Use-after-free in vuln-crate",
+                "references": [{"type": "ADVISORY", "url": "https://rustsec.org/advisories/RUSTSEC-2024-0001.html"}]
+            })))
+            .expect(1)
             .mount(&osv_server)
             .await;
 
@@ -331,10 +338,8 @@ mod tests {
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/query"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "vulns": []
-            })))
+            .and(path("/querybatch"))
+            .respond_with(NoVulns)
             .mount(&osv_server)
             .await;
 
@@ -395,10 +400,8 @@ mod tests {
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/query"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "vulns": []
-            })))
+            .and(path("/querybatch"))
+            .respond_with(NoVulns)
             .mount(&osv_server)
             .await;
 
@@ -447,7 +450,7 @@ mod tests {
 
         // OSV returns a server error -- should surface as a tool error
         Mock::given(method("POST"))
-            .and(path("/query"))
+            .and(path("/querybatch"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&osv_server)
             .await;
@@ -460,6 +463,84 @@ mod tests {
             result.is_error,
             "OSV API error should surface as a tool error"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_batches_queries_and_fetches_each_advisory_once() {
+        let crates_server = MockServer::start().await;
+        let osv_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "crate": {
+                    "name": "my-crate",
+                    "max_version": "1.0.0",
+                    "description": "Test crate",
+                    "downloads": 100,
+                    "created_at": "2026-01-01T00:00:00.000000Z",
+                    "updated_at": "2026-01-01T00:00:00.000000Z"
+                },
+                "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2026-01-01T00:00:00.000000Z", "downloads": 100}]
+            })))
+            .mount(&crates_server)
+            .await;
+
+        let deps: Vec<_> = (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "crate_id": format!("dep-{i}"), "req": "^1", "kind": "normal",
+                    "optional": false, "version_id": i
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/crates/my-crate/1.0.0/dependencies"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "dependencies": deps })),
+            )
+            .mount(&crates_server)
+            .await;
+
+        // dep-3 and dep-7 share one advisory; everything else is clean.
+        let results: Vec<_> = (0..51)
+            .map(|i| match i {
+                4 | 8 => serde_json::json!({"vulns": [{"id": "GHSA-shared"}]}),
+                _ => serde_json::json!({}),
+            })
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results })),
+            )
+            .expect(1)
+            .mount(&osv_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/vulns/GHSA-shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "GHSA-shared",
+                "summary": "Shared advisory"
+            })))
+            .expect(1)
+            .mount(&osv_server)
+            .await;
+
+        let state = test_state(&crates_server.uri(), &osv_server.uri());
+        let result = super::build(state)
+            .call(serde_json::json!({"name": "my-crate"}))
+            .await;
+
+        let text = result.all_text();
+        assert!(!result.is_error, "{text}");
+        assert!(text.contains("### dep-3 -- GHSA-shared"), "{text}");
+        assert!(text.contains("### dep-7 -- GHSA-shared"), "{text}");
+        assert!(text.contains("Dependencies checked**: 50"), "{text}");
+        assert!(text.contains("Vulnerabilities found**: 2"), "{text}");
+        // One batch plus one detail fetch, instead of 51 queries.
+        assert_eq!(osv_server.received_requests().await.unwrap().len(), 2);
     }
 
     #[test]

@@ -69,6 +69,7 @@ impl CratesIoClient {
                     "{}/{}/{}/HEAD/{}",
                     self.github_raw_base_url, owner, repo, path
                 );
+                self.github_throttle.wait().await;
                 let resp = self.http.get(&url).send().await?;
                 if resp.status().is_success() {
                     let content = read_changelog(resp, &path).await?;
@@ -396,5 +397,36 @@ mod tests {
             Err(other) => panic!("expected ResponseTooLarge, got {other:?}"),
             Ok(_) => panic!("expected ResponseTooLarge, got Ok"),
         }
+    }
+
+    #[tokio::test]
+    async fn github_requests_are_paced_by_their_own_interval() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/crates/mycrate"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(crate_json("mycrate", Some("https://github.com/owner/repo"))),
+            )
+            .mount(&server)
+            .await;
+
+        let interval = Duration::from_millis(20);
+        let client = CratesIoClient::with_base_url(
+            "test",
+            Duration::from_millis(0),
+            Duration::from_secs(5),
+            &server.uri(),
+        )
+        .unwrap()
+        .with_github_raw_url(&server.uri())
+        .with_github_min_interval(interval);
+
+        let start = std::time::Instant::now();
+        client.fetch_changelog("mycrate").await.unwrap();
+        // One crates.io request, then every filename under both prefixes.
+        let github_requests = server.received_requests().await.unwrap().len() - 1;
+        assert!(github_requests > 1);
+        assert!(start.elapsed() >= interval * (github_requests as u32 - 1));
     }
 }
