@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::{body::Body, http::Request};
-use cratesio_mcp::middleware::{response_cache, response_cache_stack};
+use axum::{body::Body, http::HeaderName, http::Request};
+use cratesio_mcp::middleware::{
+    ClientKey, ClientThrottleConfig, ClientThrottleLayer, FLY_CLIENT_IP_HEADER, client_key,
+    response_cache, response_cache_stack,
+};
 use cratesio_mcp::{prompts, resources, state::AppState, tools};
 use serde_json::json;
 use tower::ServiceBuilder;
@@ -1798,4 +1801,138 @@ async fn without_the_repair_a_cache_hit_replays_the_first_id() {
 
     assert_eq!(first["id"], json!(1));
     assert_eq!(second["id"], json!(1), "this is the bug reported in #199");
+}
+
+// ── Per-client throttling (#208) ───────────────────────────────────────────
+//
+// The unit tests in src/middleware.rs cover the limiter itself. These cover
+// the part they cannot: that the ClientKey derived from an HTTP header
+// actually reaches the MCP-level layer. The MCP stack sees parsed MCP
+// requests and never HTTP headers, so the key only gets there through
+// HttpTransport::bridge_extension. Drop that one call and the layer silently
+// throttles nothing at all, with every unit test still green.
+
+/// Stands in for the axum middleware in main.rs that tags each request.
+async fn attach_test_client_key(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let key = client_key(
+        req.headers(),
+        Some(&HeaderName::from_static(FLY_CLIENT_IP_HEADER)),
+        None,
+    );
+    req.extensions_mut().insert(key);
+    next.run(req).await
+}
+
+/// The production wiring: keyed throttle on the MCP stack, key bridged in.
+fn throttled_app(server: &MockServer, rate_limit_rps: u32) -> axum::Router {
+    let router = test_router(test_state(server));
+    let (app, _handle) = HttpTransport::new(router)
+        .disable_origin_validation()
+        .bridge_extension::<ClientKey>()
+        .layer(
+            ServiceBuilder::new()
+                .layer(ClientThrottleLayer::new(ClientThrottleConfig {
+                    rate_limit_rps,
+                    max_concurrent: 0,
+                    ..ClientThrottleConfig::default()
+                }))
+                .into_inner(),
+        )
+        .into_router_with_handle();
+
+    app.layer(axum::middleware::from_fn(attach_test_client_key))
+}
+
+async fn list_tools_as(app: &axum::Router, client_ip: &str, id: u32) -> serde_json::Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Fly-Client-IP", client_ip)
+        .body(Body::from(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
+        )))
+        .unwrap();
+
+    let response = app.clone().oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// #208 itself: one caller looping requests must not get everyone else
+/// rejected.
+#[tokio::test]
+async fn a_client_at_its_limit_does_not_get_another_client_rejected() {
+    let server = MockServer::start().await;
+    let app = throttled_app(&server, 2);
+    let noisy = "198.51.100.1";
+
+    for id in 1..=2 {
+        let response = list_tools_as(&app, noisy, id).await;
+        assert!(
+            response.get("result").is_some(),
+            "request {id} is within the per-client limit, got {response}"
+        );
+    }
+
+    let refused = list_tools_as(&app, noisy, 3).await;
+    assert_eq!(
+        refused["error"]["data"]["kind"], "rate_limit",
+        "the third request in one second is over the limit, got {refused}"
+    );
+
+    let other = list_tools_as(&app, "203.0.113.7", 4).await;
+    assert!(
+        other.get("result").is_some(),
+        "a second client must be served while the first is throttled, got {other}"
+    );
+}
+
+/// An IPv6 client normally controls a whole /64, so keying on the full
+/// address would make the limit free to evade with no forgery at all.
+#[tokio::test]
+async fn rotating_within_one_ipv6_prefix_does_not_buy_more_budget() {
+    let server = MockServer::start().await;
+    let app = throttled_app(&server, 2);
+
+    for id in 1..=2 {
+        let response = list_tools_as(&app, &format!("2001:db8:aa:bb::{id}"), id).await;
+        assert!(response.get("result").is_some(), "got {response}");
+    }
+
+    let refused = list_tools_as(&app, "2001:db8:aa:bb::3", 3).await;
+    assert_eq!(
+        refused["error"]["data"]["kind"], "rate_limit",
+        "a new address in the same /64 is the same client, got {refused}"
+    );
+
+    let other_prefix = list_tools_as(&app, "2001:db8:aa:cc::1", 4).await;
+    assert!(
+        other_prefix.get("result").is_some(),
+        "a genuinely different /64 is a different client, got {other_prefix}"
+    );
+}
+
+/// A short-circuited refusal still has to answer the id that asked. Replying
+/// under another caller's id is the defect #199 was about.
+#[tokio::test]
+async fn a_refused_request_answers_the_id_that_asked() {
+    let server = MockServer::start().await;
+    let app = throttled_app(&server, 1);
+    let client = "198.51.100.1";
+
+    assert!(
+        list_tools_as(&app, client, 7).await.get("result").is_some(),
+        "the first request is within the limit"
+    );
+
+    let refused = list_tools_as(&app, client, 4242).await;
+    assert_eq!(refused["id"], 4242);
+    assert_eq!(refused["error"]["code"], -32050);
 }

@@ -132,14 +132,17 @@ where
     }
 }
 
-/// The default header naming the originating client.
+/// The header Fly Proxy sets naming the originating client.
 ///
-/// Fly Proxy sets `Fly-Client-IP` on every inbound request and a client
-/// cannot forge it, which is what makes it safe to key a rate limit on.
-/// `X-Forwarded-For` is deliberately NOT consulted: on a deployment that is
-/// not behind a proxy which overwrites it, any caller could set it per
-/// request and give itself an unlimited number of buckets.
-pub const DEFAULT_CLIENT_IP_HEADER: &str = "fly-client-ip";
+/// This is NOT the default. A header is only trustworthy when something in
+/// front of this server overwrites it on every request: behind Fly Proxy
+/// `Fly-Client-IP` cannot be forged, but on a deployment exposed directly
+/// any caller can set that same header per request and mint itself an
+/// unlimited number of buckets. The same argument rules out defaulting to
+/// `X-Forwarded-For`. So the default is the TCP peer address, which cannot
+/// be forged anywhere, and an operator names their proxy's header with
+/// `--client-ip-header` once they have one.
+pub const FLY_CLIENT_IP_HEADER: &str = "fly-client-ip";
 
 /// Key identifying who a request came from, for per-client throttling.
 ///
@@ -181,7 +184,7 @@ impl fmt::Display for ClientKey {
 /// Derive the [`ClientKey`] for one request.
 ///
 /// `header` is the operator-configured header naming the client (see
-/// [`DEFAULT_CLIENT_IP_HEADER`]); `None` skips the header entirely and keys
+/// [`FLY_CLIENT_IP_HEADER`]); `None` skips the header entirely and keys
 /// on the peer address alone. `peer` is the TCP peer address, used when the
 /// header is absent or unusable. Falls back to [`ClientKey::UNKNOWN`].
 ///
@@ -193,8 +196,10 @@ pub fn client_key(
     header: Option<&HeaderName>,
     peer: Option<IpAddr>,
 ) -> ClientKey {
+    // get_all(..).last(): a proxy that adds its own header line puts it
+    // after any the client sent, so the last line is the trustworthy one.
     let from_header = header
-        .and_then(|name| headers.get(name))
+        .and_then(|name| headers.get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty());
@@ -238,12 +243,24 @@ fn normalize_addr(addr: IpAddr) -> String {
 
 /// Bucket a header value, which is an address when it parses as one.
 ///
+/// A forwarded-for style header is often APPENDED to rather than
+/// overwritten (nginx's `$proxy_add_x_forwarded_for`, an AWS ALB in its
+/// default mode), so the value arrives as
+/// `<what the client sent>, <what the proxy observed>`. Only the RIGHTMOST
+/// entry was added by the nearest proxy; everything to its left is the
+/// client's to choose, and keying on the whole string would hand a caller a
+/// fresh bucket per request just by varying the forged part. It would also
+/// skip the IPv6 prefix masking, since a list never parses as an address.
+///
 /// A value that is not an address is kept verbatim: an operator may be
 /// keying on something else entirely, such as an API key or a tenant id.
 fn normalize_key(value: &str) -> String {
-    match value.parse::<IpAddr>() {
+    let nearest = value.rsplit(',').next().unwrap_or(value).trim();
+    match nearest.parse::<IpAddr>() {
         Ok(addr) => normalize_addr(addr),
-        Err(_) => value.to_string(),
+        // Not an address, so this is not a forwarded-for list. Fall back to
+        // the whole value rather than its last comma-separated piece.
+        Err(_) => value.trim().to_string(),
     }
 }
 
@@ -728,7 +745,7 @@ mod client_key_tests {
     use super::*;
 
     fn header_name() -> HeaderName {
-        HeaderName::from_static(DEFAULT_CLIENT_IP_HEADER)
+        HeaderName::from_static(FLY_CLIENT_IP_HEADER)
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -906,6 +923,61 @@ mod client_key_tests {
             None,
         );
         assert_eq!(key.as_str(), "tenant-42");
+    }
+
+    /// nginx's `$proxy_add_x_forwarded_for` and an AWS ALB in its default
+    /// mode APPEND to the header rather than overwrite it, so the value is
+    /// `<what the client sent>, <what the proxy observed>`. Keying on the
+    /// whole string would give a caller a fresh bucket per request just by
+    /// varying the part it controls.
+    #[test]
+    fn only_the_rightmost_forwarded_for_entry_is_trusted() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let forged: Vec<_> = ["1.1.1.1, 198.51.100.1", "2.2.2.2, 198.51.100.1"]
+            .iter()
+            .map(|value| client_key(&headers(&[("x-forwarded-for", value)]), Some(&name), None))
+            .collect();
+
+        assert_eq!(
+            forged[0], forged[1],
+            "changing the client-supplied part must not change the bucket"
+        );
+        assert_eq!(forged[0].as_str(), "198.51.100.1");
+    }
+
+    /// A list never parses as an address, so keying on it verbatim would
+    /// also skip the IPv6 prefix masking.
+    #[test]
+    fn a_forwarded_for_list_still_gets_ipv6_prefix_masking() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let a = client_key(
+            &headers(&[("x-forwarded-for", "1.1.1.1, 2001:db8:aa:bb::1")]),
+            Some(&name),
+            None,
+        );
+        let b = client_key(
+            &headers(&[("x-forwarded-for", "9.9.9.9, 2001:db8:aa:bb::2")]),
+            Some(&name),
+            None,
+        );
+        assert_eq!(a, b);
+        assert_eq!(a.as_str(), "2001:db8:aa:bb::/64");
+    }
+
+    /// A proxy that adds its own header LINE puts it after any the client
+    /// sent, so the last line is the trustworthy one.
+    #[test]
+    fn the_last_header_line_wins_over_an_earlier_one() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let mut map = HeaderMap::new();
+        map.append(name.clone(), "1.1.1.1".parse().expect("client's own line"));
+        map.append(name.clone(), "198.51.100.1".parse().expect("proxy's line"));
+
+        assert_eq!(
+            client_key(&map, Some(&name), None).as_str(),
+            "198.51.100.1",
+            "the proxy appends after the client, so the last line is trusted"
+        );
     }
 
     #[test]

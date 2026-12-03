@@ -7,6 +7,16 @@ primary_region = "sjc"
 [build]
   dockerfile = "Dockerfile"
 
+[env]
+  # Key the per-client rate limit and concurrency cap on the real client
+  # rather than on the Fly Proxy address every request shares (#208).
+  #
+  # This lives here and NOT in the Dockerfile CMD: the image is published to
+  # ghcr.io for anyone to run, and Fly-Client-IP is only unforgeable behind
+  # Fly Proxy. Anywhere else it is whatever the caller typed, so trusting it
+  # by default would make the per-client limits free to bypass.
+  CRATESIO_MCP_CLIENT_IP_HEADER = "fly-client-ip"
+
 [http_service]
   internal_port = 3000
   force_https = true
