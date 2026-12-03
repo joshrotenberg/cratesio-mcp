@@ -123,6 +123,7 @@ struct OsvPackageQuery<'a> {
 pub struct OsvClient {
     http: reqwest::Client,
     base_url: String,
+    throttle: super::Throttle,
 }
 
 impl OsvClient {
@@ -144,7 +145,18 @@ impl OsvClient {
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
+            throttle: super::Throttle::new(super::throttle::DEFAULT_OSV_INTERVAL),
         })
+    }
+
+    /// Set the minimum interval between OSV.dev requests (default
+    /// [`DEFAULT_OSV_INTERVAL`](super::throttle::DEFAULT_OSV_INTERVAL)).
+    ///
+    /// The interval is shared by every caller of this client. Zero disables
+    /// pacing.
+    pub fn with_min_interval(mut self, interval: Duration) -> Self {
+        self.throttle = super::Throttle::new(interval);
+        self
     }
 
     /// Query OSV for vulnerabilities affecting a specific package version.
@@ -180,6 +192,7 @@ impl OsvClient {
 
     async fn post_query(&self, body: &OsvQueryRequest<'_>) -> Result<OsvQueryResponse, OsvError> {
         let url = format!("{}/query", self.base_url);
+        self.throttle.wait().await;
         let resp = self.http.post(&url).json(body).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -377,5 +390,23 @@ mod tests {
             Err(OsvError::InvalidInput(_))
         ));
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn requests_are_paced_by_the_min_interval() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let interval = Duration::from_millis(60);
+        let client = test_client(&server.uri()).with_min_interval(interval);
+
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            client.query_package_any("serde").await.unwrap();
+        }
+        assert!(start.elapsed() >= interval * 2);
     }
 }

@@ -77,6 +77,23 @@ impl AppState {
         })
     }
 
+    /// Set the minimum interval between requests to each non-crates.io
+    /// upstream host. Each interval is shared by every session using this
+    /// state. Zero disables pacing for that host.
+    ///
+    /// Returns `self` for builder-style chaining.
+    pub fn with_upstream_intervals(
+        mut self,
+        docs_rs: Duration,
+        osv: Duration,
+        github_raw: Duration,
+    ) -> Self {
+        self.docsrs_client = self.docsrs_client.with_min_interval(docs_rs);
+        self.osv_client = self.osv_client.with_min_interval(osv);
+        self.client = self.client.with_github_min_interval(github_raw);
+        self
+    }
+
     /// Create application state with a custom crates.io base URL (for testing).
     ///
     /// Points the `CratesIoClient` at the given base URL (e.g. wiremock server)
@@ -97,11 +114,14 @@ impl AppState {
         let client =
             CratesIoClient::with_base_url(user_agent, Duration::from_millis(0), timeout, base_url)
                 .map_err(|e| format!("Failed to create crates.io client: {e}"))?
-                .with_github_raw_url(github_raw_url);
+                .with_github_raw_url(github_raw_url)
+                .with_github_min_interval(Duration::ZERO);
         let docsrs_client = DocsRsClient::new(user_agent, timeout)
-            .map_err(|e| format!("Failed to create docs.rs client: {e}"))?;
+            .map_err(|e| format!("Failed to create docs.rs client: {e}"))?
+            .with_min_interval(Duration::ZERO);
         let osv_client = OsvClient::new(user_agent, timeout)
-            .map_err(|e| format!("Failed to create OSV client: {e}"))?;
+            .map_err(|e| format!("Failed to create OSV client: {e}"))?
+            .with_min_interval(Duration::ZERO);
         let docs_cache = DocsCache::new(10, Duration::from_secs(60));
         let deps_cache = DepsCache::new(10, Duration::from_secs(60));
 
@@ -131,11 +151,14 @@ impl AppState {
             timeout,
             crates_url,
         )
-        .map_err(|e| format!("Failed to create crates.io client: {e}"))?;
+        .map_err(|e| format!("Failed to create crates.io client: {e}"))?
+        .with_github_min_interval(Duration::ZERO);
         let docsrs_client = DocsRsClient::with_base_url(user_agent, timeout, docsrs_url)
-            .map_err(|e| format!("Failed to create docs.rs client: {e}"))?;
+            .map_err(|e| format!("Failed to create docs.rs client: {e}"))?
+            .with_min_interval(Duration::ZERO);
         let osv_client = OsvClient::with_base_url(user_agent, timeout, osv_url)
-            .map_err(|e| format!("Failed to create OSV client: {e}"))?;
+            .map_err(|e| format!("Failed to create OSV client: {e}"))?
+            .with_min_interval(Duration::ZERO);
         let docs_cache = DocsCache::new(10, Duration::from_secs(60));
         let deps_cache = DepsCache::new(10, Duration::from_secs(60));
 
