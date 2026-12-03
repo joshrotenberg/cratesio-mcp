@@ -44,6 +44,29 @@ pub use validate::InvalidInput;
 /// memory use from an oversized or malicious response.
 const MAX_TEXT_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Largest page size crates.io serves. A larger `per_page` is clamped to it
+/// rather than sent, since crates.io rejects it.
+pub const MAX_PER_PAGE: u64 = 100;
+
+/// Append `page` and `per_page` query parameters, with `page` at least 1 and
+/// `per_page` clamped to `1..=MAX_PER_PAGE`, so an out-of-range value is not
+/// sent upstream only to be rejected there.
+pub(crate) fn push_paging(
+    params: &mut Vec<(String, String)>,
+    page: Option<u64>,
+    per_page: Option<u64>,
+) {
+    if let Some(page) = page {
+        params.push(("page".into(), page.max(1).to_string()));
+    }
+    if let Some(per_page) = per_page {
+        params.push((
+            "per_page".into(),
+            per_page.clamp(1, MAX_PER_PAGE).to_string(),
+        ));
+    }
+}
+
 /// Maximum size in bytes of an upstream error body kept for an error message.
 /// An error page can be arbitrarily large, and its text ends up in the tool
 /// result the caller sees.

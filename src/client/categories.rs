@@ -13,12 +13,7 @@ impl CratesIoClient {
         per_page: Option<u64>,
     ) -> Result<CategoriesPage, Error> {
         let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(page) = page {
-            params.push(("page".into(), page.to_string()));
-        }
-        if let Some(per_page) = per_page {
-            params.push(("per_page".into(), per_page.to_string()));
-        }
+        super::push_paging(&mut params, page, per_page);
         self.get_json_query("/categories", &params).await
     }
 

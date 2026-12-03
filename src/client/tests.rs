@@ -2265,3 +2265,33 @@ async fn short_api_error_body_is_kept_whole() {
         other => panic!("expected Api, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn out_of_range_paging_is_clamped_before_sending() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/keywords"))
+        .and(query_param("page", "1"))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"keywords":[],"meta":{"total":0}}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    client.keywords(Some(0), Some(1_000_000)).await.unwrap();
+}
+
+#[tokio::test]
+async fn overlong_search_query_makes_no_request() {
+    let server = MockServer::start().await;
+    let client = test_client(&server.uri());
+
+    let query = super::CratesQuery::builder()
+        .search(&"a".repeat(10_000))
+        .build();
+    assert_invalid_input(client.crates(query).await, "long query");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}

@@ -22,17 +22,13 @@ impl CratesIoClient {
     pub async fn crates(&self, query: CratesQuery) -> Result<CratesPage, Error> {
         let mut params: Vec<(String, String)> = Vec::new();
         if let Some(search) = query.search {
+            super::validate::validate_search_query(&search)?;
             params.push(("q".into(), search));
         }
         if let Some(sort) = query.sort {
             params.push(("sort".into(), sort.as_str().into()));
         }
-        if let Some(page) = query.page {
-            params.push(("page".into(), page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page".into(), per_page.to_string()));
-        }
+        super::push_paging(&mut params, query.page, query.per_page);
         self.get_json_query("/crates", &params).await
     }
 

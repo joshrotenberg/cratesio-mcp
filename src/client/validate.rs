@@ -16,6 +16,10 @@ pub const MAX_CRATE_NAME_LEN: usize = 64;
 /// keeps an absurd argument from being parsed or echoed in full.
 const MAX_VERSION_LEN: usize = 256;
 
+/// Longest search query sent to crates.io, in characters. Real queries are a
+/// few words; this keeps an absurd one from becoming an absurd URL.
+pub const MAX_SEARCH_QUERY_LEN: usize = 256;
+
 /// How much of a rejected value an error message repeats.
 const MAX_ECHO_CHARS: usize = 64;
 
@@ -45,6 +49,13 @@ pub enum InvalidInput {
     DocsRsVersion {
         /// The rejected version, truncated for display.
         version: String,
+    },
+
+    /// A search query longer than [`MAX_SEARCH_QUERY_LEN`].
+    #[error("search query is too long: {len} characters, at most 256 are accepted")]
+    SearchQuery {
+        /// The query's length in characters.
+        len: usize,
     },
 
     /// Cannot be used as a single URL path segment.
@@ -130,6 +141,18 @@ pub fn validate_docsrs_version(version: &str) -> Result<String, InvalidInput> {
         return Err(reject());
     }
     Ok(encode_segment(version))
+}
+
+/// Check that a search query is at most [`MAX_SEARCH_QUERY_LEN`] characters.
+///
+/// The query travels as a query parameter, which the HTTP client encodes, so
+/// only its length needs checking.
+pub fn validate_search_query(query: &str) -> Result<(), InvalidInput> {
+    let len = query.chars().count();
+    if len > MAX_SEARCH_QUERY_LEN {
+        return Err(InvalidInput::SearchQuery { len });
+    }
+    Ok(())
 }
 
 /// Percent-encode a free-form identifier as one URL path segment.
@@ -289,6 +312,19 @@ mod tests {
             );
         }
         assert!(validate_docsrs_version(&"1".repeat(MAX_VERSION_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn search_query_length() {
+        assert!(validate_search_query("").is_ok());
+        assert!(validate_search_query("async runtime").is_ok());
+        assert!(validate_search_query(&"é".repeat(MAX_SEARCH_QUERY_LEN)).is_ok());
+        assert_eq!(
+            validate_search_query(&"a".repeat(MAX_SEARCH_QUERY_LEN + 1)),
+            Err(InvalidInput::SearchQuery {
+                len: MAX_SEARCH_QUERY_LEN + 1
+            })
+        );
     }
 
     #[test]
