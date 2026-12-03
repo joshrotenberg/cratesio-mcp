@@ -15,19 +15,21 @@
 //! unanswered (#199). The cache cannot know that one of the fields it stores
 //! is a correlation id, so the repair belongs here.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderName};
 
 use tower::layer::util::{Identity, Stack};
 use tower::{Layer, Service, ServiceBuilder};
+use tower_mcp::error::JsonRpcError;
 use tower_mcp::protocol::{CallToolParams, McpRequest};
 use tower_mcp::router::{RouterRequest, RouterResponse};
 use tower_resilience::cache::SharedCacheLayer;
@@ -198,11 +200,418 @@ pub fn client_key(
         .filter(|value| !value.is_empty());
 
     match from_header {
-        Some(value) => ClientKey::new(value),
+        Some(value) => ClientKey::new(normalize_key(value)),
         None => match peer {
-            Some(addr) => ClientKey::new(addr.to_string()),
+            Some(addr) => ClientKey::new(normalize_addr(addr)),
             None => ClientKey::new(ClientKey::UNKNOWN),
         },
+    }
+}
+
+/// Prefix length an IPv6 client is bucketed on.
+///
+/// A single IPv6 client is normally delegated a /64 or larger, so keying on
+/// the full address would let one client mint a fresh bucket per request by
+/// rotating within its own allocation, with every address genuine and
+/// `Fly-Client-IP` unforgeable throughout. A /64 is one LAN by design, which
+/// makes it the smallest unit that is not trivially bypassable. Clients
+/// really sharing a /64 share a bucket, which is the intended trade.
+pub const IPV6_KEY_PREFIX_BITS: u8 = 64;
+
+/// Bucket an address: IPv4 whole, IPv6 by its [`IPV6_KEY_PREFIX_BITS`] prefix.
+fn normalize_addr(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(addr) => addr.to_string(),
+        // An IPv4-mapped address is an IPv4 client. Masking it to a /64
+        // would collapse every such client onto `::/64`, which is the
+        // opposite of what this function is for.
+        IpAddr::V6(addr) => match addr.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let mut octets = addr.octets();
+                octets[usize::from(IPV6_KEY_PREFIX_BITS / 8)..].fill(0);
+                format!("{}/{}", Ipv6Addr::from(octets), IPV6_KEY_PREFIX_BITS)
+            }
+        },
+    }
+}
+
+/// Bucket a header value, which is an address when it parses as one.
+///
+/// A value that is not an address is kept verbatim: an operator may be
+/// keying on something else entirely, such as an API key or a tenant id.
+fn normalize_key(value: &str) -> String {
+    match value.parse::<IpAddr>() {
+        Ok(addr) => normalize_addr(addr),
+        Err(_) => value.to_string(),
+    }
+}
+
+/// JSON-RPC error code for a request refused by the per-client throttle.
+///
+/// The JSON-RPC server-error range is -32000 to -32099. tower-mcp already
+/// uses -32000 through -32010, -32020, -32022 and -32042, so this sits clear
+/// of them.
+pub const CLIENT_THROTTLED: i32 = -32050;
+
+/// How a per-client limit refused a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Throttled {
+    /// The client's token bucket was empty.
+    RateLimited {
+        /// Requests per second this client is allowed.
+        limit: u32,
+    },
+    /// The client already had its maximum number of requests in flight.
+    TooManyInFlight {
+        /// In-flight requests this client is allowed.
+        limit: u32,
+    },
+}
+
+impl Throttled {
+    /// The JSON-RPC error sent back to the client.
+    ///
+    /// `data` names which limit tripped so a client can tell "slow down"
+    /// from "stop overlapping requests"; the two call for different fixes.
+    pub fn to_json_rpc_error(self) -> JsonRpcError {
+        let (kind, limit, message) = match self {
+            Self::RateLimited { limit } => (
+                "rate_limit",
+                limit,
+                format!("per-client rate limit of {limit} request(s) per second exceeded"),
+            ),
+            Self::TooManyInFlight { limit } => (
+                "max_concurrent",
+                limit,
+                format!("per-client limit of {limit} concurrent request(s) exceeded"),
+            ),
+        };
+        JsonRpcError {
+            code: CLIENT_THROTTLED,
+            message,
+            data: Some(serde_json::json!({ "kind": kind, "limit": limit })),
+        }
+    }
+}
+
+/// Limits one client may consume.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientThrottleConfig {
+    /// Requests per second allowed to one client, which is also the burst
+    /// size. 0 turns the rate limit off.
+    pub rate_limit_rps: u32,
+    /// Requests one client may have in flight at once. 0 turns the cap off.
+    pub max_concurrent: u32,
+    /// How long a client with no traffic and nothing in flight is kept
+    /// before its bucket is dropped.
+    pub idle_eviction: Duration,
+    /// Hard cap on tracked clients, so a flood of distinct keys cannot grow
+    /// the map without bound.
+    pub max_keys: usize,
+}
+
+impl Default for ClientThrottleConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_rps: 5,
+            max_concurrent: 4,
+            idle_eviction: Duration::from_secs(300),
+            max_keys: 10_000,
+        }
+    }
+}
+
+impl ClientThrottleConfig {
+    /// Whether this configuration limits anything at all.
+    fn is_enabled(&self) -> bool {
+        self.rate_limit_rps > 0 || self.max_concurrent > 0
+    }
+}
+
+/// One client's bucket.
+#[derive(Debug)]
+struct ClientState {
+    /// Tokens left in this second's allowance, fractional so a refill
+    /// part-way through a second is not rounded away.
+    tokens: f64,
+    /// When `tokens` was last brought up to date.
+    last_refill: Instant,
+    /// Requests currently in flight for this client.
+    in_flight: u32,
+    /// Last time this client was seen, for eviction.
+    last_seen: Instant,
+}
+
+/// The keyed state behind [`ClientThrottle`].
+///
+/// Split out from the service so the limiting logic can be driven in tests
+/// with synthetic `Instant`s instead of sleeping.
+#[derive(Debug)]
+struct Buckets {
+    entries: HashMap<ClientKey, ClientState>,
+    config: ClientThrottleConfig,
+    last_sweep: Instant,
+}
+
+impl Buckets {
+    fn new(config: ClientThrottleConfig, now: Instant) -> Self {
+        Self {
+            entries: HashMap::new(),
+            config,
+            last_sweep: now,
+        }
+    }
+
+    /// Take one request's worth of budget for `key`, or say why not.
+    ///
+    /// On success the client's in-flight count has been incremented and the
+    /// caller owes a [`Self::release`].
+    fn try_acquire(&mut self, key: &ClientKey, now: Instant) -> Result<(), Throttled> {
+        self.sweep_if_due(now);
+
+        let rps = self.config.rate_limit_rps;
+        let max_concurrent = self.config.max_concurrent;
+        let capacity = f64::from(rps);
+
+        if !self.entries.contains_key(key) {
+            self.make_room(now);
+            self.entries.insert(
+                key.clone(),
+                ClientState {
+                    tokens: capacity,
+                    last_refill: now,
+                    in_flight: 0,
+                    last_seen: now,
+                },
+            );
+        }
+
+        let state = self
+            .entries
+            .get_mut(key)
+            .expect("entry was just inserted if missing");
+        state.last_seen = now;
+
+        // Concurrency is checked before the rate limit so a client that is
+        // already at its in-flight cap is not also charged a token for the
+        // request being refused.
+        if max_concurrent > 0 && state.in_flight >= max_concurrent {
+            return Err(Throttled::TooManyInFlight {
+                limit: max_concurrent,
+            });
+        }
+
+        if rps > 0 {
+            let elapsed = now
+                .saturating_duration_since(state.last_refill)
+                .as_secs_f64();
+            state.tokens = (state.tokens + elapsed * capacity).min(capacity);
+            state.last_refill = now;
+
+            if state.tokens < 1.0 {
+                return Err(Throttled::RateLimited { limit: rps });
+            }
+            state.tokens -= 1.0;
+        }
+
+        state.in_flight += 1;
+        Ok(())
+    }
+
+    /// Give back the in-flight slot taken by a successful `try_acquire`.
+    fn release(&mut self, key: &ClientKey) {
+        if let Some(state) = self.entries.get_mut(key) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Drop buckets that have been idle longer than the eviction window.
+    ///
+    /// A client with requests in flight is never dropped: its guard still
+    /// holds the key, and releasing into a bucket that had been recreated
+    /// would decrement a count the request never incremented.
+    fn sweep(&mut self, now: Instant) {
+        let idle = self.config.idle_eviction;
+        self.entries.retain(|_, state| {
+            state.in_flight > 0 || now.saturating_duration_since(state.last_seen) < idle
+        });
+        self.last_sweep = now;
+    }
+
+    fn sweep_if_due(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_sweep) >= self.config.idle_eviction {
+            self.sweep(now);
+        }
+    }
+
+    /// Make space for one new key if the map is at its cap.
+    ///
+    /// Sweeps first, and if that frees nothing, drops the least recently
+    /// seen idle bucket. A bucket with requests in flight is never dropped,
+    /// so a map entirely full of in-flight clients grows past `max_keys`
+    /// rather than corrupting a count; it shrinks as those requests finish.
+    fn make_room(&mut self, now: Instant) {
+        if self.entries.len() < self.config.max_keys {
+            return;
+        }
+
+        self.sweep(now);
+        if self.entries.len() < self.config.max_keys {
+            return;
+        }
+
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, state)| state.in_flight == 0)
+            .min_by_key(|(_, state)| state.last_seen)
+            .map(|(key, _)| key.clone());
+
+        if let Some(victim) = victim {
+            self.entries.remove(&victim);
+        }
+    }
+
+    #[cfg(test)]
+    fn tracked_keys(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Layer applying [`ClientThrottleConfig`] per [`ClientKey`].
+///
+/// Belongs OUTSIDE the global rate limiter and bulkhead. Keyed limiting
+/// placed inside them would let a heavy client take a global token or
+/// bulkhead slot before being refused per-key, which is the starvation this
+/// exists to prevent (#208).
+///
+/// A request carrying no [`ClientKey`] passes through untouched. That is the
+/// stdio transport, where there is one local client and per-client limiting
+/// means nothing. An HTTP request whose client could not be identified
+/// carries [`ClientKey::UNKNOWN`] and IS limited, in a bucket shared with
+/// every other unidentified client.
+#[derive(Clone, Debug)]
+pub struct ClientThrottleLayer {
+    buckets: Arc<Mutex<Buckets>>,
+    enabled: bool,
+}
+
+impl ClientThrottleLayer {
+    pub fn new(config: ClientThrottleConfig) -> Self {
+        Self {
+            enabled: config.is_enabled(),
+            buckets: Arc::new(Mutex::new(Buckets::new(config, Instant::now()))),
+        }
+    }
+}
+
+impl<S> Layer<S> for ClientThrottleLayer {
+    type Service = ClientThrottle<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ClientThrottle {
+            inner,
+            buckets: Arc::clone(&self.buckets),
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// Service produced by [`ClientThrottleLayer`].
+#[derive(Clone, Debug)]
+pub struct ClientThrottle<S> {
+    inner: S,
+    buckets: Arc<Mutex<Buckets>>,
+    enabled: bool,
+}
+
+/// Returns a client's in-flight slot when the request finishes, however it
+/// finishes.
+struct InFlightGuard {
+    buckets: Arc<Mutex<Buckets>>,
+    key: ClientKey,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        // Recover from poisoning exactly as the acquire path does. Skipping
+        // the release instead would leak the slot permanently: poisoning is
+        // forever, so every client would get `max_concurrent` more requests
+        // and then be refused for the life of the process, and buckets stuck
+        // at `in_flight > 0` are never evicted, so the map would grow past
+        // `max_keys`. That is the outage the acquire path fails open to
+        // avoid, reintroduced on the way out.
+        lock_recovering(&self.buckets).release(&self.key);
+    }
+}
+
+/// Take the buckets lock, recovering from a poisoned one.
+///
+/// Throttling is a fairness control, not a security boundary. A thread that
+/// panicked mid-update leaves at most one client's counters slightly wrong,
+/// whereas refusing to serve anyone turns that panic into a total outage.
+fn lock_recovering(buckets: &Arc<Mutex<Buckets>>) -> MutexGuard<'_, Buckets> {
+    buckets.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<S> Service<RouterRequest> for ClientThrottle<S>
+where
+    S: Service<RouterRequest, Response = RouterResponse>,
+    S::Future: Send + 'static,
+{
+    type Response = RouterResponse;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // The key is only known once a request arrives, so the per-client
+        // check lives in `call`. Readiness is the inner service's alone.
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: RouterRequest) -> Self::Future {
+        let key = if self.enabled {
+            req.extensions.get::<ClientKey>().cloned()
+        } else {
+            None
+        };
+
+        let Some(key) = key else {
+            let future = self.inner.call(req);
+            return Box::pin(future);
+        };
+
+        // The lock is held for this bookkeeping alone and never across an
+        // await, so a slow inner service cannot block other clients' checks.
+        let outcome = lock_recovering(&self.buckets).try_acquire(&key, Instant::now());
+
+        if let Err(throttled) = outcome {
+            tracing::debug!(
+                client = %key,
+                ?throttled,
+                "refused a request over a per-client limit"
+            );
+            let id = req.id.clone();
+            let error = throttled.to_json_rpc_error();
+            return Box::pin(async move {
+                Ok(RouterResponse {
+                    id,
+                    inner: Err(error),
+                })
+            });
+        }
+
+        let guard = InFlightGuard {
+            buckets: Arc::clone(&self.buckets),
+            key,
+        };
+        let future = self.inner.call(req);
+        Box::pin(async move {
+            let response = future.await;
+            drop(guard);
+            response
+        })
     }
 }
 
@@ -218,7 +627,7 @@ mod tests {
 
     use super::*;
 
-    fn call_tool_request(id: RequestId, query: &str) -> RouterRequest {
+    pub(super) fn call_tool_request(id: RequestId, query: &str) -> RouterRequest {
         let params: CallToolParams = serde_json::from_value(json!({
             "name": "search_crates",
             "arguments": { "query": query },
@@ -227,7 +636,7 @@ mod tests {
         RouterRequest::new(id, McpRequest::CallTool(params))
     }
 
-    fn call_tool_response(id: RequestId) -> RouterResponse {
+    pub(super) fn call_tool_response(id: RequestId) -> RouterResponse {
         let result: CallToolResult = serde_json::from_value(json!({
             "content": [{ "type": "text", "text": "ok" }],
         }))
@@ -399,6 +808,106 @@ mod client_key_tests {
         }
     }
 
+    /// An IPv6 client normally controls at least a /64, so keying on the
+    /// full address lets it mint a fresh bucket per request without forging
+    /// anything. Collapsing to the prefix is what makes the limit bind.
+    #[test]
+    fn ipv6_addresses_in_one_prefix_share_a_bucket() {
+        let name = header_name();
+        let keys: Vec<_> = [
+            "2001:db8:1:2::1",
+            "2001:db8:1:2::2",
+            "2001:db8:1:2:ffff:ffff:ffff:ffff",
+        ]
+        .iter()
+        .map(|addr| client_key(&headers(&[("fly-client-ip", addr)]), Some(&name), None))
+        .collect();
+
+        assert_eq!(keys[0], keys[1], "two addresses in one /64 are one client");
+        assert_eq!(keys[0], keys[2], "the whole /64 is one client");
+        assert_eq!(keys[0].as_str(), "2001:db8:1:2::/64");
+
+        let other = client_key(
+            &headers(&[("fly-client-ip", "2001:db8:1:3::1")]),
+            Some(&name),
+            None,
+        );
+        assert_ne!(keys[0], other, "a different /64 is a different client");
+    }
+
+    /// Masking an IPv4-mapped address to a /64 would put every IPv4 client
+    /// behind it into one `::/64` bucket, which is the opposite of keying.
+    #[test]
+    fn an_ipv4_mapped_address_keys_as_ipv4() {
+        let name = header_name();
+        let mapped = client_key(
+            &headers(&[("fly-client-ip", "::ffff:198.51.100.1")]),
+            Some(&name),
+            None,
+        );
+        let plain = client_key(
+            &headers(&[("fly-client-ip", "198.51.100.1")]),
+            Some(&name),
+            None,
+        );
+        assert_eq!(mapped, plain);
+        assert_eq!(mapped.as_str(), "198.51.100.1");
+
+        let other_mapped = client_key(
+            &headers(&[("fly-client-ip", "::ffff:198.51.100.2")]),
+            Some(&name),
+            None,
+        );
+        assert_ne!(
+            mapped, other_mapped,
+            "two IPv4-mapped clients must not collapse together"
+        );
+    }
+
+    #[test]
+    fn ipv4_addresses_are_keyed_whole() {
+        let name = header_name();
+        let a = client_key(
+            &headers(&[("fly-client-ip", "198.51.100.1")]),
+            Some(&name),
+            None,
+        );
+        let b = client_key(
+            &headers(&[("fly-client-ip", "198.51.100.2")]),
+            Some(&name),
+            None,
+        );
+        assert_ne!(a, b, "IPv4 is not collapsed to a prefix");
+    }
+
+    #[test]
+    fn the_peer_address_is_normalized_the_same_way() {
+        let a = client_key(
+            &HeaderMap::new(),
+            None,
+            Some("2001:db8:1:2::1".parse().expect("peer")),
+        );
+        let b = client_key(
+            &HeaderMap::new(),
+            None,
+            Some("2001:db8:1:2::9".parse().expect("peer")),
+        );
+        assert_eq!(a, b, "the peer-address path must not be the bypass");
+        assert_eq!(a.as_str(), "2001:db8:1:2::/64");
+    }
+
+    /// An operator may point `--client-ip-header` at something that is not
+    /// an address, such as a tenant id. It is then used as given.
+    #[test]
+    fn a_header_value_that_is_not_an_address_is_kept_verbatim() {
+        let key = client_key(
+            &headers(&[("fly-client-ip", "tenant-42")]),
+            Some(&header_name()),
+            None,
+        );
+        assert_eq!(key.as_str(), "tenant-42");
+    }
+
     #[test]
     fn no_header_and_no_peer_is_the_shared_unknown_bucket() {
         let key = client_key(&HeaderMap::new(), Some(&header_name()), None);
@@ -414,5 +923,389 @@ mod client_key_tests {
             Some("198.51.100.1".parse().expect("peer")),
         );
         assert_eq!(key.as_str(), "198.51.100.1");
+    }
+}
+
+#[cfg(test)]
+mod client_throttle_tests {
+    use std::convert::Infallible;
+
+    use serde_json::json;
+    use tower::{ServiceExt, service_fn};
+    use tower_mcp::protocol::RequestId;
+
+    use super::tests::{call_tool_request, call_tool_response};
+    use super::*;
+
+    fn config(rate_limit_rps: u32, max_concurrent: u32) -> ClientThrottleConfig {
+        ClientThrottleConfig {
+            rate_limit_rps,
+            max_concurrent,
+            ..ClientThrottleConfig::default()
+        }
+    }
+
+    fn key(name: &str) -> ClientKey {
+        ClientKey::new(name)
+    }
+
+    /// The point of #208: one client running at its limit must not spend
+    /// another client's budget.
+    #[test]
+    fn a_client_at_its_rate_limit_does_not_touch_another_client_s_budget() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(config(2, 0), base);
+        let (noisy, quiet) = (key("198.51.100.1"), key("203.0.113.7"));
+
+        assert!(buckets.try_acquire(&noisy, base).is_ok());
+        assert!(buckets.try_acquire(&noisy, base).is_ok());
+        assert_eq!(
+            buckets.try_acquire(&noisy, base),
+            Err(Throttled::RateLimited { limit: 2 }),
+            "the third request in one second is over the limit"
+        );
+
+        assert!(
+            buckets.try_acquire(&quiet, base).is_ok(),
+            "a different client must still be served while the first is throttled"
+        );
+    }
+
+    #[test]
+    fn tokens_refill_over_time() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(config(2, 0), base);
+        let client = key("198.51.100.1");
+
+        assert!(buckets.try_acquire(&client, base).is_ok());
+        assert!(buckets.try_acquire(&client, base).is_ok());
+        assert!(buckets.try_acquire(&client, base).is_err());
+
+        assert!(
+            buckets
+                .try_acquire(&client, base + Duration::from_millis(500))
+                .is_ok(),
+            "half a second refills one of two tokens per second"
+        );
+    }
+
+    /// The bulkhead half. `get_dependency_tree` can run for 20 s, so a client
+    /// holding every in-flight slot is the worse of the two starvation paths.
+    #[test]
+    fn concurrency_is_counted_per_client_and_released() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(config(0, 2), base);
+        let (noisy, quiet) = (key("198.51.100.1"), key("203.0.113.7"));
+
+        assert!(buckets.try_acquire(&noisy, base).is_ok());
+        assert!(buckets.try_acquire(&noisy, base).is_ok());
+        assert_eq!(
+            buckets.try_acquire(&noisy, base),
+            Err(Throttled::TooManyInFlight { limit: 2 }),
+            "a third concurrent request is over the cap"
+        );
+
+        assert!(
+            buckets.try_acquire(&quiet, base).is_ok(),
+            "another client's slots are its own"
+        );
+
+        buckets.release(&noisy);
+        assert!(
+            buckets.try_acquire(&noisy, base).is_ok(),
+            "finishing a request gives the slot back"
+        );
+    }
+
+    /// A request refused on concurrency must not also be charged a token:
+    /// otherwise a client at its in-flight cap burns its rate budget on
+    /// requests that were never served.
+    #[test]
+    fn a_request_refused_on_concurrency_is_not_charged_a_token() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(config(10, 1), base);
+        let client = key("198.51.100.1");
+
+        assert!(buckets.try_acquire(&client, base).is_ok());
+        for _ in 0..5 {
+            assert_eq!(
+                buckets.try_acquire(&client, base),
+                Err(Throttled::TooManyInFlight { limit: 1 })
+            );
+        }
+
+        buckets.release(&client);
+        // 10 tokens, 1 spent on the request that was served, so 9 remain.
+        for _ in 0..9 {
+            assert!(buckets.try_acquire(&client, base).is_ok());
+            buckets.release(&client);
+        }
+        assert_eq!(
+            buckets.try_acquire(&client, base),
+            Err(Throttled::RateLimited { limit: 10 }),
+            "only the served requests spent tokens"
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_turns_that_limit_off() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(config(0, 0), base);
+        let client = key("198.51.100.1");
+        for _ in 0..1_000 {
+            assert!(buckets.try_acquire(&client, base).is_ok());
+        }
+    }
+
+    #[test]
+    fn idle_buckets_are_evicted() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(
+            ClientThrottleConfig {
+                rate_limit_rps: 10,
+                max_concurrent: 0,
+                idle_eviction: Duration::from_secs(60),
+                max_keys: 1_000,
+            },
+            base,
+        );
+
+        let gone = key("198.51.100.1");
+        assert!(buckets.try_acquire(&gone, base).is_ok());
+        buckets.release(&gone);
+        assert_eq!(buckets.tracked_keys(), 1);
+
+        let fresh = key("203.0.113.7");
+        assert!(
+            buckets
+                .try_acquire(&fresh, base + Duration::from_secs(61))
+                .is_ok()
+        );
+        assert_eq!(
+            buckets.tracked_keys(),
+            1,
+            "the idle bucket is dropped, leaving only the new one"
+        );
+    }
+
+    /// Releasing into a bucket that had been evicted and recreated would
+    /// decrement a count the request never incremented, so a client with
+    /// work in flight is never dropped.
+    #[test]
+    fn a_client_with_requests_in_flight_is_never_evicted() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(
+            ClientThrottleConfig {
+                rate_limit_rps: 10,
+                max_concurrent: 0,
+                idle_eviction: Duration::from_secs(60),
+                max_keys: 1_000,
+            },
+            base,
+        );
+
+        let busy = key("198.51.100.1");
+        assert!(buckets.try_acquire(&busy, base).is_ok());
+
+        let fresh = key("203.0.113.7");
+        assert!(
+            buckets
+                .try_acquire(&fresh, base + Duration::from_secs(61))
+                .is_ok()
+        );
+        assert_eq!(
+            buckets.tracked_keys(),
+            2,
+            "the in-flight bucket survives the sweep"
+        );
+    }
+
+    #[test]
+    fn the_map_stays_bounded_under_a_flood_of_distinct_keys() {
+        let base = Instant::now();
+        let mut buckets = Buckets::new(
+            ClientThrottleConfig {
+                rate_limit_rps: 100,
+                max_concurrent: 0,
+                idle_eviction: Duration::from_secs(300),
+                max_keys: 4,
+            },
+            base,
+        );
+
+        for i in 0..500u64 {
+            let client = key(&format!("198.51.100.{i}"));
+            let now = base + Duration::from_millis(i);
+            assert!(buckets.try_acquire(&client, now).is_ok());
+            buckets.release(&client);
+            assert!(
+                buckets.tracked_keys() <= 4,
+                "the map must never exceed max_keys, saw {}",
+                buckets.tracked_keys()
+            );
+        }
+
+        assert!(
+            buckets.entries.contains_key(&key("198.51.100.499")),
+            "eviction drops the least recently seen, not the newest"
+        );
+    }
+
+    fn throttle_service(
+        config: ClientThrottleConfig,
+    ) -> impl Service<RouterRequest, Response = RouterResponse, Error = Infallible> + Clone {
+        ClientThrottleLayer::new(config).layer(service_fn(|req: RouterRequest| async move {
+            Ok::<_, Infallible>(call_tool_response(req.id))
+        }))
+    }
+
+    fn keyed_request(id: RequestId, client: &str) -> RouterRequest {
+        let mut req = call_tool_request(id, "tower-mcp");
+        req.extensions.insert(ClientKey::new(client));
+        req
+    }
+
+    /// stdio has one local client and no HTTP headers, so a request with no
+    /// key must not be limited at all.
+    #[tokio::test]
+    async fn a_request_with_no_client_key_is_never_throttled() {
+        let mut service = throttle_service(config(1, 1));
+        for id in 0..10 {
+            let response = service
+                .ready()
+                .await
+                .expect("ready")
+                .call(call_tool_request(RequestId::Number(id), "tower-mcp"))
+                .await
+                .expect("response");
+            assert!(response.inner.is_ok(), "unkeyed requests pass through");
+        }
+    }
+
+    /// A refusal is a JSON-RPC error carried inside the response, and it must
+    /// answer the id that asked. Replying under another caller's id is the
+    /// defect #199 was about, and a short-circuit is exactly where it would
+    /// come back.
+    #[tokio::test]
+    async fn a_throttled_request_is_refused_under_its_own_id() {
+        let mut service = throttle_service(config(1, 0));
+
+        let first = service
+            .ready()
+            .await
+            .expect("ready")
+            .call(keyed_request(RequestId::Number(1), "198.51.100.1"))
+            .await
+            .expect("response");
+        assert!(first.inner.is_ok(), "the first request is within the limit");
+
+        let refused = service
+            .ready()
+            .await
+            .expect("ready")
+            .call(keyed_request(RequestId::Number(99), "198.51.100.1"))
+            .await
+            .expect("response");
+
+        assert_eq!(
+            refused.id,
+            RequestId::Number(99),
+            "the refusal must answer the caller that was refused"
+        );
+        let error = refused.inner.expect_err("the second request is refused");
+        assert_eq!(error.code, CLIENT_THROTTLED);
+        assert_eq!(
+            error.data,
+            Some(json!({ "kind": "rate_limit", "limit": 1 })),
+            "the client is told which limit it hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throttled_client_does_not_block_another_client() {
+        let mut service = throttle_service(config(1, 0));
+        let noisy = "198.51.100.1";
+
+        for _ in 0..5 {
+            let _ = service
+                .ready()
+                .await
+                .expect("ready")
+                .call(keyed_request(RequestId::Number(1), noisy))
+                .await
+                .expect("response");
+        }
+
+        let quiet = service
+            .ready()
+            .await
+            .expect("ready")
+            .call(keyed_request(RequestId::Number(2), "203.0.113.7"))
+            .await
+            .expect("response");
+        assert!(
+            quiet.inner.is_ok(),
+            "a second client is served while the first is being refused"
+        );
+    }
+
+    /// Mutex poisoning is permanent. A release path that gave up on a
+    /// poisoned lock would leak every in-flight slot, so each client would
+    /// get `max_concurrent` more requests and then be refused for the life
+    /// of the process, and those buckets could never be evicted.
+    #[tokio::test]
+    async fn slots_are_still_returned_after_the_lock_is_poisoned() {
+        let layer = ClientThrottleLayer::new(config(0, 1));
+        let buckets = Arc::clone(&layer.buckets);
+
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let poisoner = Arc::clone(&buckets);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().expect("lock");
+            panic!("poison the buckets mutex");
+        })
+        .join();
+        std::panic::set_hook(hook);
+
+        assert!(buckets.is_poisoned(), "the test must actually poison it");
+
+        let mut service = layer.layer(service_fn(|req: RouterRequest| async move {
+            Ok::<_, Infallible>(call_tool_response(req.id))
+        }));
+
+        for id in 0..5 {
+            let response = service
+                .ready()
+                .await
+                .expect("ready")
+                .call(keyed_request(RequestId::Number(id), "198.51.100.1"))
+                .await
+                .expect("response");
+            assert!(
+                response.inner.is_ok(),
+                "request {id} was refused, so the slot was never returned"
+            );
+        }
+    }
+
+    /// The in-flight count has to come back however the request ends, so the
+    /// guard is dropped on the response path rather than on success only.
+    #[tokio::test]
+    async fn finishing_a_request_returns_its_in_flight_slot() {
+        let mut service = throttle_service(config(0, 1));
+        for id in 0..5 {
+            let response = service
+                .ready()
+                .await
+                .expect("ready")
+                .call(keyed_request(RequestId::Number(id), "198.51.100.1"))
+                .await
+                .expect("response");
+            assert!(
+                response.inner.is_ok(),
+                "sequential requests never overlap, so a cap of 1 never trips"
+            );
+        }
     }
 }
