@@ -15,11 +15,16 @@
 //! unanswered (#199). The cache cannot know that one of the fields it stores
 //! is a correlation id, so the repair belongs here.
 
+use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+use axum::http::{HeaderMap, HeaderName};
 
 use tower::layer::util::{Identity, Stack};
 use tower::{Layer, Service, ServiceBuilder};
@@ -122,6 +127,82 @@ where
             response.id = id;
             Ok(response)
         })
+    }
+}
+
+/// The default header naming the originating client.
+///
+/// Fly Proxy sets `Fly-Client-IP` on every inbound request and a client
+/// cannot forge it, which is what makes it safe to key a rate limit on.
+/// `X-Forwarded-For` is deliberately NOT consulted: on a deployment that is
+/// not behind a proxy which overwrites it, any caller could set it per
+/// request and give itself an unlimited number of buckets.
+pub const DEFAULT_CLIENT_IP_HEADER: &str = "fly-client-ip";
+
+/// Key identifying who a request came from, for per-client throttling.
+///
+/// Bridged from the HTTP request's extensions into the MCP request's
+/// extensions by `HttpTransport::bridge_extension`, because the MCP-level
+/// middleware stack sees parsed MCP requests and never the HTTP headers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClientKey(Arc<str>);
+
+impl ClientKey {
+    /// The key used when the client cannot be identified.
+    ///
+    /// Every unidentified request shares this one bucket. That is the
+    /// deliberate choice: exempting them instead would make "send no
+    /// identifying header" a way to opt out of the limit. On Fly the header
+    /// is set by the proxy, so a real client cannot reach this case.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    pub fn new(key: impl AsRef<str>) -> Self {
+        Self(Arc::from(key.as_ref()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this key stands for a client we could not identify.
+    pub fn is_unknown(&self) -> bool {
+        &*self.0 == Self::UNKNOWN
+    }
+}
+
+impl fmt::Display for ClientKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Derive the [`ClientKey`] for one request.
+///
+/// `header` is the operator-configured header naming the client (see
+/// [`DEFAULT_CLIENT_IP_HEADER`]); `None` skips the header entirely and keys
+/// on the peer address alone. `peer` is the TCP peer address, used when the
+/// header is absent or unusable. Falls back to [`ClientKey::UNKNOWN`].
+///
+/// A header value that is empty or not valid UTF-8 is treated as absent
+/// rather than as a key of its own, so a client cannot claim an empty
+/// bucket distinct from everyone else's.
+pub fn client_key(
+    headers: &HeaderMap,
+    header: Option<&HeaderName>,
+    peer: Option<IpAddr>,
+) -> ClientKey {
+    let from_header = header
+        .and_then(|name| headers.get(name))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match from_header {
+        Some(value) => ClientKey::new(value),
+        None => match peer {
+            Some(addr) => ClientKey::new(addr.to_string()),
+            None => ClientKey::new(ClientKey::UNKNOWN),
+        },
     }
 }
 
@@ -230,5 +311,108 @@ mod tests {
             cache_key(&list),
             "non-tool methods must never hit"
         );
+    }
+}
+
+#[cfg(test)]
+mod client_key_tests {
+    use super::*;
+
+    fn header_name() -> HeaderName {
+        HeaderName::from_static(DEFAULT_CLIENT_IP_HEADER)
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                HeaderName::from_static(name),
+                value.parse().expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn the_configured_header_wins_over_the_peer_address() {
+        let key = client_key(
+            &headers(&[("fly-client-ip", "203.0.113.7")]),
+            Some(&header_name()),
+            Some("198.51.100.1".parse().expect("peer")),
+        );
+        assert_eq!(key.as_str(), "203.0.113.7");
+    }
+
+    #[test]
+    fn the_peer_address_is_used_when_the_header_is_absent() {
+        let key = client_key(
+            &HeaderMap::new(),
+            Some(&header_name()),
+            Some("198.51.100.1".parse().expect("peer")),
+        );
+        assert_eq!(key.as_str(), "198.51.100.1");
+    }
+
+    /// `X-Forwarded-For` is client-settable on a deployment that is not
+    /// behind a proxy which overwrites it. Keying on it would let any caller
+    /// mint an unlimited number of buckets, so it is only ever read when the
+    /// operator names it explicitly.
+    #[test]
+    fn x_forwarded_for_is_ignored_unless_the_operator_configures_it() {
+        let headers = headers(&[("x-forwarded-for", "203.0.113.7")]);
+        let peer: IpAddr = "198.51.100.1".parse().expect("peer");
+
+        let default = client_key(&headers, Some(&header_name()), Some(peer));
+        assert_eq!(
+            default.as_str(),
+            "198.51.100.1",
+            "the default configuration must not trust x-forwarded-for"
+        );
+
+        let configured = client_key(
+            &headers,
+            Some(&HeaderName::from_static("x-forwarded-for")),
+            Some(peer),
+        );
+        assert_eq!(
+            configured.as_str(),
+            "203.0.113.7",
+            "an operator who names the header gets it"
+        );
+    }
+
+    /// An empty or blank header value must not become a bucket of its own:
+    /// that would be a one-request opt-out from everyone else's bucket.
+    #[test]
+    fn a_blank_header_value_falls_through_to_the_peer_address() {
+        for blank in ["", "   "] {
+            let key = client_key(
+                &headers(&[("fly-client-ip", blank)]),
+                Some(&header_name()),
+                Some("198.51.100.1".parse().expect("peer")),
+            );
+            assert_eq!(
+                key.as_str(),
+                "198.51.100.1",
+                "a blank value must be treated as absent, not as a key"
+            );
+        }
+    }
+
+    #[test]
+    fn no_header_and_no_peer_is_the_shared_unknown_bucket() {
+        let key = client_key(&HeaderMap::new(), Some(&header_name()), None);
+        assert_eq!(key.as_str(), ClientKey::UNKNOWN);
+        assert!(key.is_unknown());
+    }
+
+    #[test]
+    fn passing_no_header_name_keys_on_the_peer_address_alone() {
+        let key = client_key(
+            &headers(&[("fly-client-ip", "203.0.113.7")]),
+            None,
+            Some("198.51.100.1".parse().expect("peer")),
+        );
+        assert_eq!(key.as_str(), "198.51.100.1");
     }
 }
