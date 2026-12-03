@@ -19,7 +19,7 @@ use crate::tools::output::{DocSearchMatch, SearchDocsOutput, schema, structured}
 pub struct SearchDocsInput {
     /// Crate name (e.g. "serde", "tokio")
     name: String,
-    /// Version (default: "latest")
+    /// Version: "latest" or an exact version such as "1.0.0" (default: "latest")
     #[serde(default = "default_version")]
     version: String,
     /// Search query (matched against item names, case-insensitive)

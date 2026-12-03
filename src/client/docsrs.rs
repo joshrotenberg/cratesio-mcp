@@ -138,12 +138,12 @@ impl DocsRsClient {
 
     /// Fetch the rustdoc JSON for a crate version.
     ///
-    /// The `version` parameter accepts `"latest"`, an exact semver version or
-    /// a semver requirement. A name or version docs.rs would reject returns
-    /// [`DocsRsError::InvalidInput`] without making a request.
+    /// The `version` parameter accepts `"latest"` or an exact semver version.
+    /// Any other name or version returns [`DocsRsError::InvalidInput`] without
+    /// making a request.
     pub async fn fetch_rustdoc(&self, name: &str, version: &str) -> Result<Crate, DocsRsError> {
         let name = super::validate::validate_crate_name(name)?;
-        let encoded_version = super::validate::validate_version_req(version)?;
+        let encoded_version = super::validate::validate_docsrs_version(version)?;
         let url = format!(
             "{}/crate/{}/{}/json.gz",
             self.base_url, name, encoded_version
@@ -514,21 +514,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_rustdoc_encodes_a_version_requirement() {
+    async fn fetch_rustdoc_rejects_version_requirements() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/crate/serde/%3E%3D1.0%2C%20%3C2/json.gz"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_bytes(synthetic_crate_json())
-                    .insert_header("content-type", "application/json"),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
         let client =
             DocsRsClient::with_base_url("test", Duration::from_secs(30), &server.uri()).unwrap();
-        client.fetch_rustdoc("serde", ">=1.0, <2").await.unwrap();
+
+        // Each distinct requirement would be its own cache key and its own
+        // download of the same rustdoc JSON.
+        for req in ["1", "^1", ">=1.0, <2", "*"] {
+            assert!(
+                matches!(
+                    client.fetch_rustdoc("serde", req).await,
+                    Err(DocsRsError::InvalidInput(_))
+                ),
+                "{req:?} was accepted"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 }

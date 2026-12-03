@@ -38,12 +38,11 @@ pub enum InvalidInput {
         version: String,
     },
 
-    /// Not `latest`, an exact version or a version requirement.
+    /// Neither `latest` nor an exact semver version.
     #[error(
-        "invalid version {version:?}: expected \"latest\", an exact version such as \"1.0.0\", \
-         or a requirement such as \"^1.2\""
+        "invalid version {version:?}: expected \"latest\" or an exact version such as \"1.0.0\""
     )]
-    VersionReq {
+    DocsRsVersion {
         /// The rejected version, truncated for display.
         version: String,
     },
@@ -111,20 +110,23 @@ pub fn validate_version(version: &str) -> Result<String, InvalidInput> {
     Ok(encode_segment(version))
 }
 
-/// Check that `version` is `latest`, an exact semver version or a semver
-/// version requirement, which is what docs.rs accepts, and return it encoded
-/// as a path segment.
-pub fn validate_version_req(version: &str) -> Result<String, InvalidInput> {
-    let reject = || InvalidInput::VersionReq {
+/// Check that `version` is `latest` or an exact semver version, and return it
+/// encoded as a path segment.
+///
+/// docs.rs also accepts semver requirements such as `^1`, but every distinct
+/// requirement string is a separate docs-cache key and a separate download of
+/// the whole rustdoc JSON, so a caller cycling through `1`, `^1`, `>=1`, `*`
+/// and so on would fetch the same large file over and over. `latest` and exact
+/// versions keep the set of cacheable keys to the versions a crate has
+/// actually published.
+pub fn validate_docsrs_version(version: &str) -> Result<String, InvalidInput> {
+    let reject = || InvalidInput::DocsRsVersion {
         version: echo(version),
     };
-    if version.is_empty() || version.len() > MAX_VERSION_LEN {
-        return Err(reject());
+    if version == "latest" {
+        return Ok(version.to_string());
     }
-    let valid = version == "latest"
-        || semver::Version::parse(version).is_ok()
-        || semver::VersionReq::parse(version).is_ok();
-    if !valid {
+    if version.len() > MAX_VERSION_LEN || semver::Version::parse(version).is_err() {
         return Err(reject());
     }
     Ok(encode_segment(version))
@@ -262,25 +264,16 @@ mod tests {
 
     #[test]
     fn docsrs_versions() {
-        for ok in [
-            "latest",
-            "1.0.0",
-            "1.0.0+build",
+        for ok in ["latest", "1.0.0", "1.0.0+build", "0.1.0-alpha.1"] {
+            assert_eq!(validate_docsrs_version(ok).as_deref(), Ok(ok));
+        }
+        for bad in [
+            "",
             "1",
-            "1.2",
             "^1.2",
             "~0.3",
             "*",
-        ] {
-            assert!(validate_version_req(ok).is_ok(), "{ok:?} was rejected");
-        }
-        // A requirement with characters that are not path-safe is encoded.
-        assert_eq!(
-            validate_version_req(">=1.0, <2").as_deref(),
-            Ok("%3E%3D1.0%2C%20%3C2")
-        );
-        for bad in [
-            "",
+            ">=1.0, <2",
             "newest",
             "../../../etc/passwd",
             "1.0.0/../../x",
@@ -289,13 +282,13 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    validate_version_req(bad),
-                    Err(InvalidInput::VersionReq { .. })
+                    validate_docsrs_version(bad),
+                    Err(InvalidInput::DocsRsVersion { .. })
                 ),
                 "{bad:?} was accepted"
             );
         }
-        assert!(validate_version_req(&"1".repeat(MAX_VERSION_LEN + 1)).is_err());
+        assert!(validate_docsrs_version(&"1".repeat(MAX_VERSION_LEN + 1)).is_err());
     }
 
     #[test]

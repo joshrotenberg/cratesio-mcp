@@ -19,7 +19,7 @@ use crate::tools::output::{DocumentOutput, schema, structured};
 pub struct GetCrateDocsInput {
     /// Crate name (e.g. "serde", "tokio")
     name: String,
-    /// Version (default: "latest")
+    /// Version: "latest" or an exact version such as "1.0.0" (default: "latest")
     #[serde(default = "default_version")]
     version: String,
     /// Module path to browse (e.g. "de", "io::util"). Omit for crate root.
