@@ -243,19 +243,25 @@ The HTTP transport includes a [tower](https://github.com/tower-rs/tower) middlew
 
 ### Sharing one instance between clients
 
-The global rate limit and concurrency cap are one budget for everyone, so on a
-shared instance a single caller looping requests can crowd out every other
-client. Per-client limits, keyed by the originating client, keep one caller's
-traffic to itself. A refused request gets JSON-RPC error `-32050`, with `data.kind`
-naming which limit it hit (`rate_limit` or `max_concurrent`).
+On a shared instance, nothing stops one caller looping requests from crowding
+out every other client. Per-client limits, keyed by the originating client,
+keep one caller's traffic to itself. A refused request gets JSON-RPC error
+`-32050`, with `data.kind` naming which limit it hit (`rate_limit` or
+`max_concurrent`).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--per-client-rate-limit-rps` | `5` | Requests per second from any one client. `0` disables. |
 | `--per-client-max-concurrent` | `4` | Requests one client may have in flight. `0` disables. |
 | `--client-ip-header` | *(empty)* | Header naming the client. Empty keys on the TCP peer address. |
-| `--inbound-rate-limit-rps` | `10` | Global ceiling across all clients. `0` disables. |
-| `--max-concurrent` | `10` | Global in-flight ceiling across all clients. |
+| `--inbound-rate-limit-rps` | `10` | Intended ceiling across all clients. `0` disables. See the note below. |
+| `--max-concurrent` | `10` | Intended in-flight ceiling across all clients. See the note below. |
+
+> **Note:** the two across-all-clients limits currently have no effect on the
+> HTTP transport. Their middleware is rebuilt per request, so each request
+> meets a fresh allowance. They work on stdio. Tracked in
+> [#213](https://github.com/joshrotenberg/cratesio-mcp/issues/213); the
+> per-client limits above are unaffected and do apply.
 
 `--client-ip-header` is empty by default on purpose. A header is only
 trustworthy when something in front of this server sets it on every request; on

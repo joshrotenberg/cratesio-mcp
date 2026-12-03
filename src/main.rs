@@ -54,7 +54,12 @@ struct Args {
     #[arg(short, long, default_value = "stdio")]
     transport: Transport,
 
-    /// Maximum concurrent requests (concurrency limit)
+    /// Maximum concurrent requests across all clients together.
+    ///
+    /// NOTE: like --inbound-rate-limit-rps, this currently has no effect on
+    /// the HTTP transport, because BulkheadLayer builds its semaphore in
+    /// layer() and the stack is rebuilt per request. See issue #213. The
+    /// per-client cap, --per-client-max-concurrent, does apply.
     #[arg(long, default_value = "10")]
     max_concurrent: usize,
 
@@ -146,8 +151,13 @@ struct Args {
     #[arg(long, default_value = "false")]
     log_requests: bool,
 
-    /// Inbound requests per second accepted across all clients together
-    /// (HTTP and stdio). 0 disables the global rate limit.
+    /// Inbound requests per second accepted across all clients together.
+    /// 0 disables the global rate limit.
+    ///
+    /// NOTE: this currently has no effect on the HTTP transport. tower-mcp
+    /// rebuilds the middleware stack per request and RateLimiterLayer builds
+    /// its token bucket in layer(), so every request meets a full allowance.
+    /// It works on stdio. See issue #213.
     #[arg(long, default_value = "10")]
     inbound_rate_limit_rps: u32,
 

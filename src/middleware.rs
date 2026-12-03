@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -255,12 +255,35 @@ fn normalize_addr(addr: IpAddr) -> String {
 /// A value that is not an address is kept verbatim: an operator may be
 /// keying on something else entirely, such as an API key or a tenant id.
 fn normalize_key(value: &str) -> String {
+    let had_list = value.contains(',');
     let nearest = value.rsplit(',').next().unwrap_or(value).trim();
-    match nearest.parse::<IpAddr>() {
-        Ok(addr) => normalize_addr(addr),
-        // Not an address, so this is not a forwarded-for list. Fall back to
-        // the whole value rather than its last comma-separated piece.
-        Err(_) => value.trim().to_string(),
+
+    if let Ok(addr) = nearest.parse::<IpAddr>() {
+        return normalize_addr(addr);
+    }
+
+    // Some proxies append the client as `ip:port` (Azure Application
+    // Gateway, an AWS ALB with client port preservation). The source port
+    // changes per connection, so leaving it in the key would be a fresh
+    // bucket per request, which is the bypass the rightmost-entry rule is
+    // there to close.
+    if let Ok(addr) = nearest.parse::<SocketAddr>() {
+        return normalize_addr(addr.ip());
+    }
+
+    // A bracketed IPv6 address with no port: `[2001:db8::1]`.
+    if let Some(bracketed) = nearest.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
+        && let Ok(addr) = bracketed.parse::<IpAddr>()
+    {
+        return normalize_addr(addr);
+    }
+
+    if had_list {
+        // Not an address, but still a list: the entry the nearest proxy
+        // added is the only part the client did not choose.
+        nearest.to_string()
+    } else {
+        value.trim().to_string()
     }
 }
 
@@ -978,6 +1001,65 @@ mod client_key_tests {
             "198.51.100.1",
             "the proxy appends after the client, so the last line is trusted"
         );
+    }
+
+    /// Azure Application Gateway, and an AWS ALB with client port
+    /// preservation, append the client as `ip:port`. The source port changes
+    /// per connection, so leaving it in the key is a new bucket per request.
+    #[test]
+    fn a_forwarded_for_entry_with_a_port_keys_on_the_address_alone() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let a = client_key(
+            &headers(&[("x-forwarded-for", "1.1.1.1, 198.51.100.1:1000")]),
+            Some(&name),
+            None,
+        );
+        let b = client_key(
+            &headers(&[("x-forwarded-for", "2.2.2.2, 198.51.100.1:2000")]),
+            Some(&name),
+            None,
+        );
+        assert_eq!(
+            a, b,
+            "neither the forged part nor the port may change the bucket"
+        );
+        assert_eq!(a.as_str(), "198.51.100.1");
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_entry_with_or_without_a_port_is_masked() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let with_port = client_key(
+            &headers(&[("x-forwarded-for", "[2001:db8:aa:bb::1]:443")]),
+            Some(&name),
+            None,
+        );
+        let without_port = client_key(
+            &headers(&[("x-forwarded-for", "[2001:db8:aa:bb::9]")]),
+            Some(&name),
+            None,
+        );
+        assert_eq!(with_port.as_str(), "2001:db8:aa:bb::/64");
+        assert_eq!(without_port, with_port);
+    }
+
+    /// A list whose last entry is not an address at all still must not be
+    /// keyed whole, or the client-chosen prefix comes back as the key.
+    #[test]
+    fn a_list_with_an_unparseable_last_entry_keys_on_that_entry() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let a = client_key(
+            &headers(&[("x-forwarded-for", "1.1.1.1, proxy-a")]),
+            Some(&name),
+            None,
+        );
+        let b = client_key(
+            &headers(&[("x-forwarded-for", "2.2.2.2, proxy-a")]),
+            Some(&name),
+            None,
+        );
+        assert_eq!(a, b);
+        assert_eq!(a.as_str(), "proxy-a");
     }
 
     #[test]
