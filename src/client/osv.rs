@@ -21,6 +21,10 @@ pub enum OsvError {
     /// Non-200 response from the API.
     #[error("OSV API error ({status}): {message}")]
     Api { status: u16, message: String },
+
+    /// The crate name or version was rejected before any request was made.
+    #[error(transparent)]
+    InvalidInput(#[from] super::validate::InvalidInput),
 }
 
 // ── Response types ─────────────────────────────────────────────────────────
@@ -149,6 +153,8 @@ impl OsvClient {
         name: &str,
         version: &str,
     ) -> Result<OsvQueryResponse, OsvError> {
+        let name = super::validate::validate_crate_name(name)?;
+        super::validate::validate_version(version)?;
         let body = OsvQueryRequest {
             package: OsvPackageQuery {
                 name,
@@ -161,6 +167,7 @@ impl OsvClient {
 
     /// Query OSV for all known vulnerabilities for a package (any version).
     pub async fn query_package_any(&self, name: &str) -> Result<OsvQueryResponse, OsvError> {
+        let name = super::validate::validate_crate_name(name)?;
         let body = OsvQueryRequest {
             package: OsvPackageQuery {
                 name,
@@ -343,5 +350,32 @@ mod tests {
             }
             other => panic!("expected Api, got {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_names_and_versions_make_no_request() {
+        let server = MockServer::start().await;
+        let client = test_client(&server.uri());
+
+        for name in [
+            "../etc/passwd",
+            "~/.ssh/id_rsa",
+            "",
+            "BEGIN RSA PRIVATE KEY",
+        ] {
+            assert!(matches!(
+                client.query_package_any(name).await,
+                Err(OsvError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client.query_package(name, "1.0.0").await,
+                Err(OsvError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            client.query_package("serde", "../../x").await,
+            Err(OsvError::InvalidInput(_))
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 }
