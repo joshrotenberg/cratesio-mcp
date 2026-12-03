@@ -1252,6 +1252,64 @@ async fn tool_get_crate_docs_not_found() {
     assert!(result.is_error);
 }
 
+async fn assert_rejected(client: &mut TestClient, tool: &str, args: serde_json::Value) {
+    let result = client.call_tool(tool, args.clone()).await;
+    assert!(result.is_error, "{tool} {args} was not an error");
+    let text = result.all_text();
+    assert!(text.contains("invalid"), "{tool} {args}: {text}");
+}
+
+/// #203: probe arguments are rejected before any upstream request.
+#[tokio::test]
+async fn tools_reject_invalid_names_and_versions_without_a_request() {
+    let crates_server = MockServer::start().await;
+    let docsrs_server = MockServer::start().await;
+    let osv_server = MockServer::start().await;
+    let mut docs_client =
+        full_initialized_client(&crates_server, &docsrs_server, &osv_server).await;
+    let mut crates_client = initialized_client(&crates_server).await;
+
+    let docs_calls = [
+        (
+            "get_crate_docs",
+            json!({"name": "..%2f..%2f..%2fetc%2fpasswd"}),
+        ),
+        (
+            "get_crate_docs",
+            json!({"name": "serde", "version": "../../etc/passwd"}),
+        ),
+        (
+            "search_docs",
+            json!({"name": "~/.ssh/id_rsa", "query": "x"}),
+        ),
+        (
+            "get_doc_item",
+            json!({"name": "/etc/passwd", "item_path": "x"}),
+        ),
+    ];
+    for (tool, args) in docs_calls {
+        assert_rejected(&mut docs_client, tool, args).await;
+    }
+
+    let crates_calls = [
+        ("get_crate_info", json!({"name": "BEGIN RSA PRIVATE KEY"})),
+        (
+            "get_crate_readme",
+            json!({"name": "serde", "version": "../../../etc/passwd"}),
+        ),
+        (
+            "get_crate_version",
+            json!({"name": "serde", "version": "../../me"}),
+        ),
+    ];
+    for (tool, args) in crates_calls {
+        assert_rejected(&mut crates_client, tool, args).await;
+    }
+
+    assert_eq!(crates_server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(docsrs_server.received_requests().await.unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn tool_search_docs() {
     let crates_server = MockServer::start().await;

@@ -35,6 +35,11 @@ pub enum Error {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// An argument was rejected before any request was made, because it is
+    /// not a valid crate name, version or path segment.
+    #[error(transparent)]
+    InvalidInput(#[from] super::validate::InvalidInput),
+
     /// Response body exceeded the maximum allowed size.
     #[error("response too large for {path}: {size} bytes exceeds limit of {limit}")]
     ResponseTooLarge { path: String, size: u64, limit: u64 },

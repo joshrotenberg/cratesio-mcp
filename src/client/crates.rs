@@ -38,6 +38,7 @@ impl CratesIoClient {
 
     /// Get detailed information about a crate.
     pub async fn get_crate(&self, name: &str) -> Result<CrateResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         self.get_json(&format!("/crates/{name}")).await
     }
 
@@ -60,15 +61,20 @@ impl CratesIoClient {
     ///
     /// Crates that do not exist are simply absent from the result rather than
     /// producing an error, so the caller must treat a missing name as
-    /// unresolvable.
+    /// unresolvable. A name that is not a valid crate name cannot exist, so it
+    /// is left out of the request and is likewise absent from the result.
     pub async fn crates_by_ids(&self, names: &[String]) -> Result<Vec<Crate>, Error> {
-        if names.is_empty() {
+        let capped = &names[..names.len().min(Self::MAX_IDS_PER_LOOKUP)];
+        let valid: Vec<&String> = capped
+            .iter()
+            .filter(|name| super::validate::validate_crate_name(name).is_ok())
+            .collect();
+        if valid.is_empty() {
             return Ok(Vec::new());
         }
-        let capped = &names[..names.len().min(Self::MAX_IDS_PER_LOOKUP)];
-        let mut params: Vec<(String, String)> = Vec::with_capacity(capped.len() + 1);
-        params.push(("per_page".into(), capped.len().to_string()));
-        for name in capped {
+        let mut params: Vec<(String, String)> = Vec::with_capacity(valid.len() + 1);
+        params.push(("per_page".into(), valid.len().to_string()));
+        for name in valid {
             params.push(("ids[]".into(), name.clone()));
         }
         let page: CratesPage = self.get_json_query("/crates", &params).await?;
@@ -77,6 +83,7 @@ impl CratesIoClient {
 
     /// Get download statistics for a crate (last 90 days, all versions).
     pub async fn crate_downloads(&self, name: &str) -> Result<CrateDownloads, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         self.get_json(&format!("/crates/{name}/downloads")).await
     }
 
@@ -85,6 +92,7 @@ impl CratesIoClient {
         &self,
         name: &str,
     ) -> Result<ReverseDependencies, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let raw: ReverseDependenciesRaw = self
             .get_json(&format!("/crates/{name}/reverse_dependencies"))
             .await?;
@@ -130,6 +138,7 @@ impl CratesIoClient {
         name: &str,
         settings: CrateSettings,
     ) -> Result<CrateResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let body = UpdateCrateRequest {
             crate_data: settings,
         };
@@ -140,6 +149,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication.
     pub async fn delete_crate(&self, name: &str) -> Result<(), Error> {
+        let name = super::validate::validate_crate_name(name)?;
         self.delete_ok(&format!("/crates/{name}")).await
     }
 
@@ -147,6 +157,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication.
     pub async fn follow_crate(&self, name: &str) -> Result<OkResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         self.put_empty(&format!("/crates/{name}/follow")).await
     }
 
@@ -154,6 +165,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication.
     pub async fn unfollow_crate(&self, name: &str) -> Result<OkResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         self.delete_json(&format!("/crates/{name}/follow")).await
     }
 
@@ -161,6 +173,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication.
     pub async fn is_following(&self, name: &str) -> Result<bool, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let resp: FollowingResponse = self
             .get_json_auth(&format!("/crates/{name}/following"))
             .await?;

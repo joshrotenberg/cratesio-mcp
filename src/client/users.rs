@@ -10,6 +10,7 @@ use super::wire::{
 impl CratesIoClient {
     /// Get a user's profile by GitHub username.
     pub async fn user(&self, username: &str) -> Result<User, Error> {
+        let username = super::validate::path_segment("user", username)?;
         let resp: UserResponse = self.get_json(&format!("/users/{username}")).await?;
         Ok(resp.user)
     }

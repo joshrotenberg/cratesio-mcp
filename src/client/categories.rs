@@ -24,6 +24,7 @@ impl CratesIoClient {
 
     /// Get a single category by slug.
     pub async fn category(&self, slug: &str) -> Result<Category, Error> {
+        let slug = super::validate::path_segment("category", slug)?;
         let resp: CategoryResponse = self.get_json(&format!("/categories/{slug}")).await?;
         Ok(resp.category)
     }

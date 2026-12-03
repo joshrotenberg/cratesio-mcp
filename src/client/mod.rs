@@ -8,6 +8,7 @@ pub mod error;
 pub mod osv;
 pub mod query;
 pub mod types;
+pub mod validate;
 pub(crate) mod wire;
 
 mod categories;
@@ -37,6 +38,7 @@ use tokio::time::Instant;
 pub use error::Error;
 pub use query::{CratesQuery, CratesQueryBuilder, Sort};
 pub use types::*;
+pub use validate::InvalidInput;
 
 /// Maximum size in bytes for a text resource read (e.g. README), to bound
 /// memory use from an oversized or malicious response.

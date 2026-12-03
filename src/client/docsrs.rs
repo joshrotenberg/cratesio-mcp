@@ -12,6 +12,10 @@ pub enum DocsRsError {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// The crate name or version was rejected before any request was made.
+    #[error(transparent)]
+    InvalidInput(#[from] super::validate::InvalidInput),
+
     /// Crate or version not found on docs.rs.
     #[error("not found: {name} v{version}")]
     NotFound { name: String, version: String },
@@ -134,9 +138,16 @@ impl DocsRsClient {
 
     /// Fetch the rustdoc JSON for a crate version.
     ///
-    /// The `version` parameter accepts `"latest"` or a specific semver string.
+    /// The `version` parameter accepts `"latest"`, an exact semver version or
+    /// a semver requirement. A name or version docs.rs would reject returns
+    /// [`DocsRsError::InvalidInput`] without making a request.
     pub async fn fetch_rustdoc(&self, name: &str, version: &str) -> Result<Crate, DocsRsError> {
-        let url = format!("{}/crate/{}/{}/json.gz", self.base_url, name, version);
+        let name = super::validate::validate_crate_name(name)?;
+        let encoded_version = super::validate::validate_version_req(version)?;
+        let url = format!(
+            "{}/crate/{}/{}/json.gz",
+            self.base_url, name, encoded_version
+        );
         let resp = self.http.get(&url).send().await?;
 
         let status = resp.status();
@@ -469,5 +480,55 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("format v"));
         assert!(msg.contains("consider updating the rustdoc-types dependency"));
+    }
+
+    #[tokio::test]
+    async fn fetch_rustdoc_rejects_invalid_input_without_a_request() {
+        let server = MockServer::start().await;
+        let client =
+            DocsRsClient::with_base_url("test", Duration::from_secs(30), &server.uri()).unwrap();
+
+        // The names and versions docs.rs logged in #203.
+        let cases = [
+            ("..%2f..%2f..%2fetc%2fpasswd", "latest"),
+            ("%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd", "latest"),
+            ("....//....//etc/passwd", "latest"),
+            ("~/.ssh/id_rsa", "latest"),
+            ("~/.aws/credentials", "latest"),
+            ("BEGIN RSA PRIVATE KEY", "latest"),
+            ("async (page) => { return 'cap_probe_ok'; }", "latest"),
+            ("/etc/passwd", "latest"),
+            ("serde", "../../../etc/passwd"),
+            ("serde", "latest/../../x"),
+            ("serde", ""),
+        ];
+        for (name, version) in cases {
+            match client.fetch_rustdoc(name, version).await {
+                Err(DocsRsError::InvalidInput(_)) => {}
+                Err(other) => panic!("{name:?} {version:?}: expected InvalidInput, got {other}"),
+                Ok(_) => panic!("{name:?} {version:?}: expected InvalidInput, got Ok"),
+            }
+        }
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_rustdoc_encodes_a_version_requirement() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/crate/serde/%3E%3D1.0%2C%20%3C2/json.gz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(synthetic_crate_json())
+                    .insert_header("content-type", "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            DocsRsClient::with_base_url("test", Duration::from_secs(30), &server.uri()).unwrap();
+        client.fetch_rustdoc("serde", ">=1.0, <2").await.unwrap();
     }
 }

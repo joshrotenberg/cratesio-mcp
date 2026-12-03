@@ -3,10 +3,10 @@ use std::time::Duration;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::CratesIoClient;
 use super::types::{
     CrateSettings, NewGitHubConfig, NewGitLabConfig, PublishMetadata, VersionSettings,
 };
+use super::{CratesIoClient, Error};
 
 // ── backoff_for ──────────────────────────────────────────────────────────────
 
@@ -474,6 +474,35 @@ async fn crates_by_ids_makes_no_request_for_an_empty_name_list() {
 
     assert!(crates.is_empty());
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn crates_by_ids_leaves_out_names_that_cannot_exist() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .and(query_param("per_page", "1"))
+        .and(query_param("ids[]", "serde"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"crates":[],"meta":{"total":0}}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    let names = vec!["../etc/passwd".to_string(), "serde".to_string()];
+    client.crates_by_ids(&names).await.unwrap();
+
+    let only_invalid = vec!["~/.ssh/id_rsa".to_string()];
+    assert!(
+        client
+            .crates_by_ids(&only_invalid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 // ── crate_downloads ────────────────────────────────────────────────────────
@@ -2086,4 +2115,113 @@ async fn publish_sends_binary_body() {
     assert!(warnings.invalid_categories.is_empty());
     assert!(warnings.invalid_badges.is_empty());
     assert!(warnings.other.is_empty());
+}
+
+// ── input validation (#203) ────────────────────────────────────────────────
+
+/// Crate-name arguments docs.rs saw in its logs, in #203.
+const PROBE_NAMES: &[&str] = &[
+    "../../../etc/passwd",
+    "..%2f..%2f..%2fetc%2fpasswd",
+    "%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+    "....//....//etc/passwd",
+    "~/.ssh/id_rsa",
+    "BEGIN RSA PRIVATE KEY",
+    "async (page) => { return 'cap_probe_ok'; }",
+    "/proc/self/environ",
+    "",
+];
+
+fn assert_invalid_input<T: std::fmt::Debug>(result: Result<T, Error>, arg: &str) {
+    match result {
+        Err(Error::InvalidInput(_)) => {}
+        other => panic!("{arg:?}: expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_crate_names_make_no_request() {
+    let server = MockServer::start().await;
+    let client = test_client(&server.uri());
+
+    for name in PROBE_NAMES {
+        assert_invalid_input(client.get_crate(name).await, name);
+        assert_invalid_input(client.crate_downloads(name).await, name);
+        assert_invalid_input(client.crate_reverse_dependencies(name).await, name);
+        assert_invalid_input(client.crate_versions(name, None, None).await, name);
+        assert_invalid_input(client.crate_owners(name).await, name);
+        assert_invalid_input(client.crate_version(name, "1.0.0").await, name);
+        assert_invalid_input(client.crate_readme(name, "1.0.0").await, name);
+        assert_invalid_input(client.crate_dependencies(name, "1.0.0").await, name);
+        assert_invalid_input(client.fetch_changelog(name).await.map(|_| ()), name);
+    }
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn invalid_versions_make_no_request() {
+    let server = MockServer::start().await;
+    let client = test_client(&server.uri());
+
+    for version in ["latest", "../../../etc/passwd", "1.0.0/../../me", "", "^1"] {
+        assert_invalid_input(client.crate_version("serde", version).await, version);
+        assert_invalid_input(client.crate_readme("serde", version).await, version);
+        assert_invalid_input(client.version_downloads("serde", version).await, version);
+        assert_invalid_input(client.crate_authors("serde", version).await, version);
+    }
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn invalid_input_error_names_the_rule() {
+    let server = MockServer::start().await;
+    let client = test_client(&server.uri());
+
+    let err = client.get_crate("../etc/passwd").await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("invalid crate name"), "{msg}");
+    assert!(msg.contains("must start with an ASCII letter"), "{msg}");
+}
+
+#[tokio::test]
+async fn free_form_segments_are_percent_encoded() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/keywords/..%2F..%2Fme"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    // Encoded, the value stays inside /keywords/ and cannot reach /me.
+    let err = client.keyword("../../me").await.unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+
+    // A bare dot segment is rejected outright, since URL parsers resolve it
+    // even when percent-encoded.
+    assert_invalid_input(client.keyword("..").await, "..");
+    assert_invalid_input(client.category(".").await, ".");
+    assert_invalid_input(client.user("").await, "");
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn version_build_metadata_reaches_the_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates/serde/1.0.0+build.1/readme"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("readme"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = test_client(&server.uri());
+
+    assert_eq!(
+        client.crate_readme("serde", "1.0.0+build.1").await.unwrap(),
+        "readme"
+    );
 }

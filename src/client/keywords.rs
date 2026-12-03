@@ -24,6 +24,7 @@ impl CratesIoClient {
 
     /// Get a single keyword by ID.
     pub async fn keyword(&self, id: &str) -> Result<Keyword, Error> {
+        let id = super::validate::path_segment("keyword", id)?;
         let resp: KeywordResponse = self.get_json(&format!("/keywords/{id}")).await?;
         Ok(resp.keyword)
     }
