@@ -432,6 +432,7 @@ dependencies = [
  "reqwest",
  "rustdoc-types",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",

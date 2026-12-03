@@ -13,17 +13,13 @@ impl CratesIoClient {
         per_page: Option<u64>,
     ) -> Result<CategoriesPage, Error> {
         let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(page) = page {
-            params.push(("page".into(), page.to_string()));
-        }
-        if let Some(per_page) = per_page {
-            params.push(("per_page".into(), per_page.to_string()));
-        }
+        super::push_paging(&mut params, page, per_page);
         self.get_json_query("/categories", &params).await
     }
 
     /// Get a single category by slug.
     pub async fn category(&self, slug: &str) -> Result<Category, Error> {
+        let slug = super::validate::path_segment("category", slug)?;
         let resp: CategoryResponse = self.get_json(&format!("/categories/{slug}")).await?;
         Ok(resp.category)
     }

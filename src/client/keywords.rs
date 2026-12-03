@@ -13,17 +13,13 @@ impl CratesIoClient {
         per_page: Option<u64>,
     ) -> Result<KeywordsPage, Error> {
         let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(page) = page {
-            params.push(("page".into(), page.to_string()));
-        }
-        if let Some(per_page) = per_page {
-            params.push(("per_page".into(), per_page.to_string()));
-        }
+        super::push_paging(&mut params, page, per_page);
         self.get_json_query("/keywords", &params).await
     }
 
     /// Get a single keyword by ID.
     pub async fn keyword(&self, id: &str) -> Result<Keyword, Error> {
+        let id = super::validate::path_segment("keyword", id)?;
         let resp: KeywordResponse = self.get_json(&format!("/keywords/{id}")).await?;
         Ok(resp.keyword)
     }

@@ -10,6 +10,7 @@ use super::wire::{
 impl CratesIoClient {
     /// Get a user's profile by GitHub username.
     pub async fn user(&self, username: &str) -> Result<User, Error> {
+        let username = super::validate::path_segment("user", username)?;
         let resp: UserResponse = self.get_json(&format!("/users/{username}")).await?;
         Ok(resp.user)
     }
@@ -51,12 +52,7 @@ impl CratesIoClient {
         per_page: Option<u64>,
     ) -> Result<(Vec<Version>, bool), Error> {
         let mut params: Vec<(String, String)> = Vec::new();
-        if let Some(page) = page {
-            params.push(("page".into(), page.to_string()));
-        }
-        if let Some(per_page) = per_page {
-            params.push(("per_page".into(), per_page.to_string()));
-        }
+        super::push_paging(&mut params, page, per_page);
         let resp: MyUpdatesResponse = self.get_json_query_auth("/me/updates", &params).await?;
         Ok((resp.versions, resp.meta.more))
     }

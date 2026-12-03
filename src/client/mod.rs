@@ -8,6 +8,7 @@ pub mod error;
 pub mod osv;
 pub mod query;
 pub mod types;
+pub mod validate;
 pub(crate) mod wire;
 
 mod categories;
@@ -37,10 +38,73 @@ use tokio::time::Instant;
 pub use error::Error;
 pub use query::{CratesQuery, CratesQueryBuilder, Sort};
 pub use types::*;
+pub use validate::InvalidInput;
 
 /// Maximum size in bytes for a text resource read (e.g. README), to bound
 /// memory use from an oversized or malicious response.
 const MAX_TEXT_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Largest page size crates.io serves. A larger `per_page` is clamped to it
+/// rather than sent, since crates.io rejects it.
+pub const MAX_PER_PAGE: u64 = 100;
+
+/// Append `page` and `per_page` query parameters, with `page` at least 1 and
+/// `per_page` clamped to `1..=MAX_PER_PAGE`, so an out-of-range value is not
+/// sent upstream only to be rejected there.
+pub(crate) fn push_paging(
+    params: &mut Vec<(String, String)>,
+    page: Option<u64>,
+    per_page: Option<u64>,
+) {
+    if let Some(page) = page {
+        params.push(("page".into(), page.max(1).to_string()));
+    }
+    if let Some(per_page) = per_page {
+        params.push((
+            "per_page".into(),
+            per_page.clamp(1, MAX_PER_PAGE).to_string(),
+        ));
+    }
+}
+
+/// Maximum size in bytes of an upstream error body kept for an error message.
+/// An error page can be arbitrarily large, and its text ends up in the tool
+/// result the caller sees.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+/// Read at most `limit` bytes of a response body.
+///
+/// Returns the bytes read and whether the body had more, without buffering
+/// the rest of it.
+pub(crate) async fn read_prefix(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let room = limit - buf.len();
+        if chunk.len() > room {
+            buf.extend_from_slice(&chunk[..room]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, false))
+}
+
+/// The text of an upstream error body, capped at [`MAX_ERROR_BODY_BYTES`].
+pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
+    match read_prefix(resp, MAX_ERROR_BODY_BYTES).await {
+        Ok((bytes, truncated)) => {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                text.push_str("… (truncated)");
+            }
+            text
+        }
+        Err(_) => String::new(),
+    }
+}
 
 // ── Auth ────────────────────────────────────────────────────────────────────
 
@@ -248,7 +312,7 @@ impl CratesIoClient {
         } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             Err(Error::RateLimited)
         } else {
-            let text = resp.text().await.unwrap_or_default();
+            let text = error_body_text(resp).await;
             Err(Error::Api {
                 status: status.as_u16(),
                 message: text,

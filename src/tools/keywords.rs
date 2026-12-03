@@ -46,15 +46,18 @@ pub fn build(state: Arc<AppState>) -> Tool {
         .extractor_handler(
             state,
             |State(state): State<Arc<AppState>>, Json(input): Json<KeywordsInput>| async move {
+                // The client clamps the same way; doing it here keeps the
+                // page number in the output true to what was fetched.
+                let page = input.page.max(1);
                 let response = state
                     .client
-                    .keywords(Some(input.page), Some(input.per_page))
+                    .keywords(Some(page), Some(input.per_page))
                     .await
                     .tool_context("Crates.io API error")?;
 
                 let mut output = format!(
                     "# Crates.io Keywords (page {}, {} total)\n\n",
-                    input.page, response.meta.total
+                    page, response.meta.total
                 );
 
                 for kw in &response.keywords {

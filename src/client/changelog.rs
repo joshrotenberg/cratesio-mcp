@@ -1,6 +1,6 @@
 //! Changelog fetching from GitHub repositories.
 
-use super::{CratesIoClient, Error};
+use super::{CratesIoClient, Error, MAX_TEXT_RESPONSE_BYTES};
 
 /// The result of a changelog fetch attempt.
 pub enum ChangelogResult {
@@ -71,7 +71,7 @@ impl CratesIoClient {
                 );
                 let resp = self.http.get(&url).send().await?;
                 if resp.status().is_success() {
-                    let content = resp.text().await?;
+                    let content = read_changelog(resp, &path).await?;
                     return Ok(ChangelogResult::Found {
                         // The matched path, so the caller can tell
                         // `CHANGELOG.md` from `tokio/CHANGELOG.md`.
@@ -84,6 +84,28 @@ impl CratesIoClient {
 
         Ok(ChangelogResult::NotFound)
     }
+}
+
+/// Read a changelog body, bounded to [`MAX_TEXT_RESPONSE_BYTES`].
+///
+/// The file comes from whatever repository the crate's metadata names, so its
+/// size is not ours to trust.
+async fn read_changelog(resp: reqwest::Response, path: &str) -> Result<String, Error> {
+    let too_large = |size| Error::ResponseTooLarge {
+        path: path.to_string(),
+        size,
+        limit: MAX_TEXT_RESPONSE_BYTES,
+    };
+    if let Some(len) = resp.content_length()
+        && len > MAX_TEXT_RESPONSE_BYTES
+    {
+        return Err(too_large(len));
+    }
+    let (bytes, truncated) = super::read_prefix(resp, MAX_TEXT_RESPONSE_BYTES as usize).await?;
+    if truncated {
+        return Err(too_large(bytes.len() as u64 + 1));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Extract `(owner, repo)` from a GitHub URL, or return `None` if it is not
@@ -336,5 +358,43 @@ mod tests {
     fn parse_github_repo_incomplete() {
         assert!(parse_github_repo("https://github.com/").is_none());
         assert!(parse_github_repo("https://github.com/owner").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_changelog_rejects_an_oversized_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/crates/mycrate"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(crate_json("mycrate", Some("https://github.com/owner/repo"))),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/owner/repo/HEAD/CHANGELOG.md"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("x".repeat(MAX_TEXT_RESPONSE_BYTES as usize + 1)),
+            )
+            .mount(&server)
+            .await;
+
+        let client = CratesIoClient::with_base_url(
+            "test",
+            Duration::from_millis(0),
+            Duration::from_secs(5),
+            &server.uri(),
+        )
+        .unwrap()
+        .with_github_raw_url(&server.uri());
+        match client.fetch_changelog("mycrate").await {
+            Err(Error::ResponseTooLarge { path, limit, .. }) => {
+                assert_eq!(path, "CHANGELOG.md");
+                assert_eq!(limit, MAX_TEXT_RESPONSE_BYTES);
+            }
+            Err(other) => panic!("expected ResponseTooLarge, got {other:?}"),
+            Ok(_) => panic!("expected ResponseTooLarge, got Ok"),
+        }
     }
 }

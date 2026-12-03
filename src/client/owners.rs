@@ -11,18 +11,21 @@ use super::wire::{
 impl CratesIoClient {
     /// Get owners/maintainers of a crate.
     pub async fn crate_owners(&self, name: &str) -> Result<Vec<User>, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let resp: OwnersResponse = self.get_json(&format!("/crates/{name}/owners")).await?;
         Ok(resp.users)
     }
 
     /// Get user owners of a crate.
     pub async fn crate_user_owners(&self, name: &str) -> Result<Vec<User>, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let resp: OwnersResponse = self.get_json(&format!("/crates/{name}/owner_user")).await?;
         Ok(resp.users)
     }
 
     /// Get team owners of a crate.
     pub async fn crate_team_owners(&self, name: &str) -> Result<Vec<User>, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let resp: OwnersResponse = self.get_json(&format!("/crates/{name}/owner_team")).await?;
         Ok(resp.users)
     }
@@ -33,6 +36,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication. `logins` are GitHub usernames or team names.
     pub async fn add_owners(&self, name: &str, logins: Vec<String>) -> Result<OkResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let body = OwnersRequest { users: logins };
         self.put_json(&format!("/crates/{name}/owners"), &body)
             .await
@@ -46,6 +50,7 @@ impl CratesIoClient {
         name: &str,
         logins: Vec<String>,
     ) -> Result<OkResponse, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let body = OwnersRequest { users: logins };
         self.delete_json_with_body(&format!("/crates/{name}/owners"), &body)
             .await
@@ -55,6 +60,7 @@ impl CratesIoClient {
     ///
     /// Requires authentication.
     pub async fn crate_owner_invitations(&self, name: &str) -> Result<Vec<OwnerInvitation>, Error> {
+        let name = super::validate::validate_crate_name(name)?;
         let resp: OwnerInvitationsResponse = self
             .get_json_auth(&format!("/crates/{name}/owner_invitations"))
             .await?;
@@ -88,6 +94,7 @@ impl CratesIoClient {
 
     /// Accept an owner invitation using a token (from email link).
     pub async fn accept_invitation_by_token(&self, token: &str) -> Result<u64, Error> {
+        let token = super::validate::path_segment("invitation token", token)?;
         let resp: InvitationTokenResponse = self
             .put_empty_json(&format!("/me/crate_owner_invitations/accept/{token}"))
             .await?;
