@@ -1,7 +1,10 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::HeaderName;
 use clap::{Parser, Subcommand, ValueEnum};
+use cratesio_mcp::middleware::{ClientKey, ClientThrottleConfig, ClientThrottleLayer};
 use cratesio_mcp::{middleware, prompts, resources, state::AppState, tools};
 use tower::ServiceBuilder;
 use tower::timeout::TimeoutLayer;
@@ -51,7 +54,12 @@ struct Args {
     #[arg(short, long, default_value = "stdio")]
     transport: Transport,
 
-    /// Maximum concurrent requests (concurrency limit)
+    /// Maximum concurrent requests across all clients together.
+    ///
+    /// NOTE: like --inbound-rate-limit-rps, this currently has no effect on
+    /// the HTTP transport, because BulkheadLayer builds its semaphore in
+    /// layer() and the stack is rebuilt per request. See issue #213. The
+    /// per-client cap, --per-client-max-concurrent, does apply.
     #[arg(long, default_value = "10")]
     max_concurrent: usize,
 
@@ -142,6 +150,59 @@ struct Args {
     /// of unexpected traffic. Logs end-user IP addresses when on.
     #[arg(long, default_value = "false")]
     log_requests: bool,
+
+    /// Inbound requests per second accepted across all clients together.
+    /// 0 disables the global rate limit.
+    ///
+    /// NOTE: this currently has no effect on the HTTP transport. tower-mcp
+    /// rebuilds the middleware stack per request and RateLimiterLayer builds
+    /// its token bucket in layer(), so every request meets a full allowance.
+    /// It works on stdio. See issue #213.
+    #[arg(long, default_value = "10")]
+    inbound_rate_limit_rps: u32,
+
+    /// Inbound requests per second accepted from any one client
+    /// (HTTP transport only). 0 disables the per-client rate limit.
+    ///
+    /// Without this, one caller looping requests fills the global budget and
+    /// every other client is rejected. See issue #208.
+    #[arg(long, default_value = "10")]
+    per_client_rate_limit_rps: u32,
+
+    /// Requests any one client may have in flight at once (HTTP transport
+    /// only). 0 disables the per-client concurrency cap.
+    ///
+    /// Matters more than the rate limit: a graph-walking tool can run for
+    /// tens of seconds, so a single client holding every slot blocks
+    /// everyone else for the duration.
+    #[arg(long, default_value = "8")]
+    per_client_max_concurrent: u32,
+
+    /// How long a request waits for per-client budget before being refused
+    /// (HTTP transport only). 0 refuses the instant a limit is reached.
+    ///
+    /// Agents routinely fire several tool calls in parallel, so refusing at
+    /// once would fail ordinary bursts. This matches the wait the global
+    /// bulkhead and rate limiter already use.
+    #[arg(long, default_value = "500")]
+    per_client_max_wait_ms: u64,
+
+    /// Header naming the originating client, used to key the per-client
+    /// limits (HTTP transport only). Defaults to empty, which keys on the
+    /// TCP peer address.
+    ///
+    /// Only set this when something in front of this server overwrites the
+    /// header on every request: behind Fly Proxy that is `fly-client-ip`,
+    /// behind a reverse proxy you control it may be `x-forwarded-for`. On a
+    /// deployment exposed directly, any header a client sends is one the
+    /// client chose, so keying on it lets a caller mint unlimited budget.
+    /// The peer address cannot be forged, which is why it is the default.
+    ///
+    /// Also settable as CRATESIO_MCP_CLIENT_IP_HEADER, which is how the
+    /// Fly deployment opts in without baking the choice into a Docker image
+    /// that is also published for anyone to run.
+    #[arg(long, env = "CRATESIO_MCP_CLIENT_IP_HEADER", default_value = "")]
+    client_ip_header: String,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -485,7 +546,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
         Transport::Stdio => {
             tracing::info!("Serving over stdio");
             let rate_limiter = RateLimiterLayer::builder()
-                .limit_for_period(10)
+                .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
                 .refresh_period(Duration::from_secs(1))
                 .timeout_duration(Duration::from_millis(500))
                 .build();
@@ -495,6 +556,8 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 .max_wait_duration(Duration::from_millis(500))
                 .build();
 
+            // No per-client throttle here: stdio is one local client, so
+            // there is nobody to be fair to.
             let mut transport = StdioTransport::new(router).layer(
                 ServiceBuilder::new()
                     .layer(TimeoutLayer::new(Duration::from_secs(
@@ -508,11 +571,33 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
         }
         Transport::Http => {
             let addr = format!("{}:{}", args.host, args.port);
+
+            // Empty means "key on the peer address alone". Anything else has
+            // to be a valid header name; failing at startup is better than
+            // silently keying every client onto one bucket.
+            let client_ip_header: Option<HeaderName> = if args.client_ip_header.is_empty() {
+                None
+            } else {
+                Some(args.client_ip_header.parse().map_err(|_| {
+                    format!(
+                        "--client-ip-header is not a valid header name: {}",
+                        args.client_ip_header
+                    )
+                })?)
+            };
+
             tracing::info!(
                 %addr,
                 cache_enabled = args.cache_enabled,
                 cache_ttl_secs = args.cache_ttl_secs,
                 cache_max_size = args.cache_max_size,
+                inbound_rate_limit_rps = args.inbound_rate_limit_rps,
+                per_client_rate_limit_rps = args.per_client_rate_limit_rps,
+                per_client_max_concurrent = args.per_client_max_concurrent,
+                per_client_max_wait_ms = args.per_client_max_wait_ms,
+                client_ip_header = client_ip_header
+                    .as_ref()
+                    .map_or("<peer address>", HeaderName::as_str),
                 "Serving over HTTP"
             );
 
@@ -535,10 +620,22 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             // (e.g., crates.io API), but McpRouter returns Infallible so the breaker
             // would need a custom failure classifier to inspect response content.
             let rate_limiter = RateLimiterLayer::builder()
-                .limit_for_period(10) // 10 requests per second
+                .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
                 .refresh_period(Duration::from_secs(1))
                 .timeout_duration(Duration::from_millis(500))
                 .build();
+
+            // Per-client limits, keyed by ClientKey. This sits OUTSIDE the
+            // global limiter and bulkhead below: keyed limiting placed
+            // inside them would let a heavy client take a global token or a
+            // bulkhead slot before being refused per-key, which does not
+            // relieve the starvation in #208 at all.
+            let client_throttle = ClientThrottleLayer::new(ClientThrottleConfig {
+                rate_limit_rps: args.per_client_rate_limit_rps,
+                max_concurrent: args.per_client_max_concurrent,
+                max_wait: Duration::from_millis(args.per_client_max_wait_ms),
+                ..ClientThrottleConfig::default()
+            });
 
             let bulkhead = BulkheadLayer::builder()
                 .max_concurrent_calls(args.max_concurrent)
@@ -563,6 +660,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 .layer(TimeoutLayer::new(Duration::from_secs(
                     args.request_timeout_secs,
                 )))
+                .layer(client_throttle)
                 .layer(rate_limiter)
                 .layer(bulkhead);
 
@@ -578,10 +676,17 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             // -32005, so the client continues without a reconnect storm. This is
             // the standalone mitigation for the GET / churn in #97 (no external
             // SessionStore required for our single-instance deployment).
+            //
+            // bridge_extension carries ClientKey from the HTTP request's
+            // extensions into the per-request MCP extensions. Without it the
+            // keyed layer above sees nothing: the MCP-level stack operates on
+            // parsed MCP requests and never on HTTP headers, which is the same
+            // reason request-origin logging lives outside the MCP service.
             let transport = if args.cache_enabled {
                 HttpTransport::new(router)
                     .disable_origin_validation()
                     .auto_reinitialize_sessions(true)
+                    .bridge_extension::<ClientKey>()
                     .layer(
                         builder
                             .layer(cache)
@@ -592,6 +697,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 HttpTransport::new(router)
                     .disable_origin_validation()
                     .auto_reinitialize_sessions(true)
+                    .bridge_extension::<ClientKey>()
                     .layer(builder.layer(McpTracingLayer::new()).into_inner())
             };
 
@@ -610,9 +716,21 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 app = app.layer(axum::middleware::from_fn(log_http_request));
             }
 
+            app = app.layer(axum::middleware::from_fn_with_state(
+                client_ip_header,
+                attach_client_key,
+            ));
+
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             tracing::info!("MCP HTTP transport listening on {}", addr);
-            axum::serve(listener, app).await?;
+            // into_make_service_with_connect_info so the per-client key can
+            // fall back to the TCP peer address when no client-IP header is
+            // configured or present.
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await?;
         }
     }
 
@@ -625,6 +743,29 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
 /// keeps the volume bounded while still surfacing the source IP and User-Agent
 /// of any high-frequency caller.
 const HTTP_LOG_SAMPLE_RATE: u64 = 50;
+
+/// Axum middleware that tags each request with the [`ClientKey`] the
+/// per-client limits are keyed on.
+///
+/// Runs for every request, including `/health`, because it is cheap and the
+/// MCP-level layer simply ignores a key it is not configured to use. The key
+/// reaches that layer through `HttpTransport::bridge_extension`.
+async fn attach_client_key(
+    axum::extract::State(header): axum::extract::State<Option<HeaderName>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // Read ConnectInfo straight out of the extensions rather than extracting
+    // it: it is absent whenever the app is served without connect info, and
+    // that is a missing fallback, not a request to reject.
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    let key = middleware::client_key(req.headers(), header.as_ref(), peer);
+    req.extensions_mut().insert(key);
+    next.run(req).await
+}
 
 /// Axum middleware that logs the originating client of a sampled subset of HTTP
 /// requests. Behind Fly.io the TCP peer is the Fly proxy, so the real client
@@ -665,6 +806,24 @@ async fn log_http_request(
     next.run(req).await
 }
 
+/// Token allowance standing in for "no global inbound rate limit".
+///
+/// `RateLimiterLayer` has no off switch and `limit_for_period(0)` allows
+/// zero requests per second, which refuses every request rather than
+/// allowing every request. A billion per second is unreachable here, so it
+/// is the off switch the flag documents.
+const UNLIMITED_RPS: usize = 1_000_000_000;
+
+/// Translate `--inbound-rate-limit-rps` into a token allowance, where 0
+/// means unlimited rather than nothing.
+fn inbound_limit(rps: u32) -> usize {
+    if rps == 0 {
+        UNLIMITED_RPS
+    } else {
+        rps as usize
+    }
+}
+
 /// Smallest tool budget worth handing out. A fraction small enough to land
 /// below this leaves no room for even the first few rate-limited calls, so
 /// clamp instead of handing a tool a budget it is guaranteed to blow.
@@ -696,6 +855,18 @@ fn tool_budget(request_timeout_secs: u64, fraction: f64) -> Duration {
 mod cli_tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// The flag documents 0 as "disables", and limit_for_period(0) would
+    /// refuse every request instead, which is the opposite.
+    #[test]
+    fn a_zero_inbound_rate_limit_means_unlimited_not_nothing() {
+        assert_eq!(inbound_limit(0), UNLIMITED_RPS);
+        assert_eq!(inbound_limit(10), 10);
+        assert!(
+            inbound_limit(0) > inbound_limit(1_000_000),
+            "0 must be the largest allowance, not the smallest"
+        );
+    }
 
     #[test]
     fn tool_budget_leaves_room_under_the_request_timeout() {

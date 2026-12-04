@@ -44,4 +44,8 @@ USER cratesio-mcp
 EXPOSE 3000
 
 ENTRYPOINT ["cratesio-mcp"]
+# No --client-ip-header here on purpose. This image is published to ghcr.io
+# for anyone to run, and a client-IP header is only trustworthy behind a proxy
+# that overwrites it. Deployments that have one opt in, for example with
+# CRATESIO_MCP_CLIENT_IP_HEADER in fly.toml (#208).
 CMD ["--transport", "http", "--host", "0.0.0.0"]

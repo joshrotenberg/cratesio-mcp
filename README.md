@@ -241,6 +241,54 @@ cratesio-mcp --transport http --port 3000
 
 The HTTP transport includes a [tower](https://github.com/tower-rs/tower) middleware stack: timeout, rate limiting, bulkhead concurrency control, optional response caching, and structured tracing.
 
+### Sharing one instance between clients
+
+On a shared instance, nothing stops one caller looping requests from crowding
+out every other client. Per-client limits, keyed by the originating client,
+keep one caller's traffic to itself. A refused request gets JSON-RPC error
+`-32050`, with `data.kind` naming which limit it hit (`rate_limit` or
+`max_concurrent`).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--per-client-rate-limit-rps` | `10` | Requests per second from any one client. `0` disables. |
+| `--per-client-max-concurrent` | `8` | Requests one client may have in flight. `0` disables. |
+| `--per-client-max-wait-ms` | `500` | How long a request waits for budget before being refused. `0` refuses at once. |
+| `--client-ip-header` | *(empty)* | Header naming the client. Empty keys on the TCP peer address. |
+| `--inbound-rate-limit-rps` | `10` | Intended ceiling across all clients. `0` disables. See the note below. |
+| `--max-concurrent` | `10` | Intended in-flight ceiling across all clients. See the note below. |
+
+> **Note:** the two across-all-clients limits currently have no effect on the
+> HTTP transport. Their middleware is rebuilt per request, so each request
+> meets a fresh allowance. They work on stdio. Tracked in
+> [#213](https://github.com/joshrotenberg/cratesio-mcp/issues/213); the
+> per-client limits above are unaffected and do apply.
+
+`--client-ip-header` is empty by default on purpose. A header is only
+trustworthy when something in front of this server sets it on every request; on
+a directly exposed deployment any header a client sends is one the client
+chose, so keying on it would let a caller mint unlimited budget. The TCP peer
+address cannot be forged, which is why it is the default. Set the flag (or
+`CRATESIO_MCP_CLIENT_IP_HEADER`) once you have such a proxy, for example
+`fly-client-ip` behind Fly.io or `x-forwarded-for` behind a reverse proxy you
+control.
+
+Forwarded-for headers are commonly *appended* to rather than overwritten
+(nginx's `$proxy_add_x_forwarded_for`, an AWS ALB in its default mode), so the
+value arrives as `<what the client sent>, <what the proxy observed>`. Only the
+rightmost entry, and the last header line, is used: everything to its left is
+the client's to choose.
+
+A request over a limit waits up to `--per-client-max-wait-ms` for budget
+before being refused, so an agent firing several tool calls in parallel is
+queued rather than failed, while a sustained excess still gets `-32050`.
+
+IPv6 clients are keyed on their /64 prefix, not the full address: a single
+client is normally delegated a whole /64, so keying on the full address would
+let it rotate through its own allocation for a fresh budget each request.
+
+Per-client limits apply to the HTTP transport only. stdio is one local client.
+
 The 2026-07-28 path supports `server/discover`, stateless requests, standardized
 MCP routing headers, and cache hints. Tool discovery marks every crates.io tool
 as read-only, non-destructive, and idempotent; resource reads advertise cache
