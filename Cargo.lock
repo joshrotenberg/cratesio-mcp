@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "cratesio-mcp"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "chrono",

@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2026-12-04
+
+### Bug Fixes
+
+- **client:** Validate and bound upstream request inputs ([#204](https://github.com/joshrotenberg/cratesio-mcp/pull/204))
+- **http:** Share the global rate limit and bulkhead across requests ([#214](https://github.com/joshrotenberg/cratesio-mcp/pull/214))
+
+### Features
+
+- Pace upstream hosts and batch OSV audit queries ([#210](https://github.com/joshrotenberg/cratesio-mcp/pull/210))
+- **http:** Key the inbound rate limit and concurrency by client ([#212](https://github.com/joshrotenberg/cratesio-mcp/pull/212))
+
+### Performance
+
+- **client:** Remember changelog locations and bound JSON bodies ([#215](https://github.com/joshrotenberg/cratesio-mcp/pull/215))
+
+
+
 ## [0.6.1] - 2026-11-30
 
 ### Features
