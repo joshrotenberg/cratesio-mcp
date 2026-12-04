@@ -77,6 +77,9 @@ pub fn response_cache(max_size: usize, ttl: Duration) -> ResponseCache {
         .on_hit(|| tracing::debug!("Cache hit"))
         .on_miss(|| tracing::debug!("Cache miss"))
         .build()
+        // The only way `build` can fail is a missing key extractor, and one
+        // is set three lines up.
+        .expect("cache key extractor is set")
 }
 
 /// The response cache with [`RestoreRequestIdLayer`] over it.

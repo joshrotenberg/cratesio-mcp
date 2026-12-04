@@ -54,13 +54,15 @@ struct Args {
     #[arg(short, long, default_value = "stdio")]
     transport: Transport,
 
-    /// Maximum concurrent requests across all clients together.
+    /// Maximum concurrent requests across all clients together. 0 disables
+    /// the global concurrency cap.
     ///
-    /// NOTE: like --inbound-rate-limit-rps, this currently has no effect on
-    /// the HTTP transport, because BulkheadLayer builds its semaphore in
-    /// layer() and the stack is rebuilt per request. See issue #213. The
-    /// per-client cap, --per-client-max-concurrent, does apply.
-    #[arg(long, default_value = "10")]
+    /// A backstop, not the main control: --per-client-max-concurrent is what
+    /// keeps one caller from starving the rest. This one exists so total
+    /// in-flight work stays bounded whatever the mix of clients, so it is set
+    /// well above the per-client cap. Requests wait up to 500 ms for a slot
+    /// before being refused.
+    #[arg(long, default_value = "64")]
     max_concurrent: usize,
 
     /// Rate limit interval between crates.io API calls (in milliseconds)
@@ -154,11 +156,12 @@ struct Args {
     /// Inbound requests per second accepted across all clients together.
     /// 0 disables the global rate limit.
     ///
-    /// NOTE: this currently has no effect on the HTTP transport. tower-mcp
-    /// rebuilds the middleware stack per request and RateLimiterLayer builds
-    /// its token bucket in layer(), so every request meets a full allowance.
-    /// It works on stdio. See issue #213.
-    #[arg(long, default_value = "10")]
+    /// A backstop over the per-client limits, so the default sits well above
+    /// what one client is allowed. Until #213 was fixed this had no effect at
+    /// all on the HTTP transport; it is deliberately not set near observed
+    /// traffic, because an aggregate limit that binds in normal operation
+    /// rejects real users rather than abusers.
+    #[arg(long, default_value = "100")]
     inbound_rate_limit_rps: u32,
 
     /// Inbound requests per second accepted from any one client
@@ -545,16 +548,25 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
     match args.transport {
         Transport::Stdio => {
             tracing::info!("Serving over stdio");
-            let rate_limiter = RateLimiterLayer::builder()
+            // build_with_handle, never build: it is the only constructor
+            // that stores the limiter in the layer, so every layer() call
+            // clones a handle to one shared bucket. build() leaves the layer
+            // to construct a bucket inside layer(), and tower-mcp's HTTP
+            // transport calls layer() once per request, so each request met a
+            // full allowance and the limit never applied (#213).
+            let (rate_limiter, _rate_limiter) = RateLimiterLayer::builder()
                 .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
                 .refresh_period(Duration::from_secs(1))
                 .timeout_duration(Duration::from_millis(500))
-                .build();
+                .build_with_handle()
+                .map_err(|e| format!("--inbound-rate-limit-rps is unusable: {e}"))?;
 
-            let bulkhead = BulkheadLayer::builder()
-                .max_concurrent_calls(args.max_concurrent)
+            // Shared semaphore, for the reason given above the rate limiter.
+            let (bulkhead, _bulkhead) = BulkheadLayer::builder()
+                .max_concurrent_calls(concurrency_limit(args.max_concurrent))
                 .max_wait_duration(Duration::from_millis(500))
-                .build();
+                .build_with_handle()
+                .map_err(|e| format!("--max-concurrent is unusable: {e}"))?;
 
             // No per-client throttle here: stdio is one local client, so
             // there is nobody to be fair to.
@@ -619,11 +631,18 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             // Note: CircuitBreakerLayer could be added for downstream service failures
             // (e.g., crates.io API), but McpRouter returns Infallible so the breaker
             // would need a custom failure classifier to inspect response content.
-            let rate_limiter = RateLimiterLayer::builder()
+            // build_with_handle, never build: it is the only constructor
+            // that stores the limiter in the layer, so every layer() call
+            // clones a handle to one shared bucket. build() leaves the layer
+            // to construct a bucket inside layer(), and tower-mcp's HTTP
+            // transport calls layer() once per request, so each request met a
+            // full allowance and the limit never applied (#213).
+            let (rate_limiter, _rate_limiter) = RateLimiterLayer::builder()
                 .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
                 .refresh_period(Duration::from_secs(1))
                 .timeout_duration(Duration::from_millis(500))
-                .build();
+                .build_with_handle()
+                .map_err(|e| format!("--inbound-rate-limit-rps is unusable: {e}"))?;
 
             // Per-client limits, keyed by ClientKey. This sits OUTSIDE the
             // global limiter and bulkhead below: keyed limiting placed
@@ -637,10 +656,12 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 ..ClientThrottleConfig::default()
             });
 
-            let bulkhead = BulkheadLayer::builder()
-                .max_concurrent_calls(args.max_concurrent)
+            // Shared semaphore, for the reason given above the rate limiter.
+            let (bulkhead, _bulkhead) = BulkheadLayer::builder()
+                .max_concurrent_calls(concurrency_limit(args.max_concurrent))
                 .max_wait_duration(Duration::from_millis(500))
-                .build();
+                .build_with_handle()
+                .map_err(|e| format!("--max-concurrent is unusable: {e}"))?;
 
             // Response caching for tool calls, plus the correlation-id repair
             // that a shared response cache needs. One store is shared across
@@ -806,21 +827,29 @@ async fn log_http_request(
     next.run(req).await
 }
 
-/// Token allowance standing in for "no global inbound rate limit".
+/// Allowance standing in for "no global limit".
 ///
-/// `RateLimiterLayer` has no off switch and `limit_for_period(0)` allows
-/// zero requests per second, which refuses every request rather than
-/// allowing every request. A billion per second is unreachable here, so it
-/// is the off switch the flag documents.
-const UNLIMITED_RPS: usize = 1_000_000_000;
+/// Neither tower-resilience layer has an off switch, and a limit of 0 means
+/// zero permits: it refuses every request rather than allowing every
+/// request. Since 0.13 both builders reject 0 outright, so a server
+/// configured that way would now fail to start instead of silently refusing
+/// everything, but either way 0 cannot be passed through. A billion is
+/// unreachable here, so it is the off switch both flags document.
+const UNLIMITED: usize = 1_000_000_000;
 
 /// Translate `--inbound-rate-limit-rps` into a token allowance, where 0
 /// means unlimited rather than nothing.
 fn inbound_limit(rps: u32) -> usize {
-    if rps == 0 {
-        UNLIMITED_RPS
+    if rps == 0 { UNLIMITED } else { rps as usize }
+}
+
+/// Translate `--max-concurrent` into a permit count, where 0 means unlimited
+/// rather than nothing.
+fn concurrency_limit(max_concurrent: usize) -> usize {
+    if max_concurrent == 0 {
+        UNLIMITED
     } else {
-        rps as usize
+        max_concurrent
     }
 }
 
@@ -856,15 +885,41 @@ mod cli_tests {
     use super::*;
     use clap::CommandFactory;
 
-    /// The flag documents 0 as "disables", and limit_for_period(0) would
-    /// refuse every request instead, which is the opposite.
+    /// Both flags document 0 as "disables", and a limit of 0 would refuse
+    /// every request instead, which is the opposite.
     #[test]
-    fn a_zero_inbound_rate_limit_means_unlimited_not_nothing() {
-        assert_eq!(inbound_limit(0), UNLIMITED_RPS);
+    fn a_zero_limit_means_unlimited_not_nothing() {
+        assert_eq!(inbound_limit(0), UNLIMITED);
         assert_eq!(inbound_limit(10), 10);
+        assert_eq!(concurrency_limit(0), UNLIMITED);
+        assert_eq!(concurrency_limit(64), 64);
         assert!(
             inbound_limit(0) > inbound_limit(1_000_000),
             "0 must be the largest allowance, not the smallest"
+        );
+        assert!(
+            concurrency_limit(0) > concurrency_limit(1_000_000),
+            "0 must be the largest allowance, not the smallest"
+        );
+    }
+
+    /// The two global limits are a backstop over the per-client ones, so
+    /// each must sit above its per-client counterpart. Equal defaults would
+    /// mean one well-behaved client could exhaust the whole server.
+    #[test]
+    fn the_global_limits_sit_above_the_per_client_ones() {
+        let args = Args::parse_from(["cratesio-mcp"]);
+        assert!(
+            args.inbound_rate_limit_rps > args.per_client_rate_limit_rps,
+            "global {} vs per-client {}",
+            args.inbound_rate_limit_rps,
+            args.per_client_rate_limit_rps
+        );
+        assert!(
+            args.max_concurrent > args.per_client_max_concurrent as usize,
+            "global {} vs per-client {}",
+            args.max_concurrent,
+            args.per_client_max_concurrent
         );
     }
 
