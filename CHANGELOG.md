@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2026-12-04
+
+### Security
+
+- **client:** Validate and bound upstream request inputs ([#204](https://github.com/joshrotenberg/cratesio-mcp/pull/204)). Crate names and versions from tool arguments went straight into crates.io and docs.rs URLs, so a caller passing an encoded path as a crate name sent that request upstream, some of it escaping `/crate/` entirely. Names, versions, keywords, categories, teams and users are now validated before any request is made, and the tool call returns an error naming the rule that was broken. Paging, search queries, error bodies and changelog reads are bounded. docs.rs no longer accepts semver requirements such as `^1` or `*`, only `latest` or an exact version, since each distinct requirement was its own cache key and its own download of the whole rustdoc JSON. **Breaking for library consumers:** `Error`, `DocsRsError` and `OsvError` each gained an `InvalidInput` variant, so an exhaustive match on any of them needs a new arm. The MCP tool surface is unchanged.
+
+### Bug Fixes
+
+- **http:** Share the global rate limit and bulkhead across requests ([#214](https://github.com/joshrotenberg/cratesio-mcp/pull/214)). `--inbound-rate-limit-rps` and `--max-concurrent` had never applied on the HTTP transport for any non-zero value: their middleware was rebuilt per request, so every request met a fresh allowance. They now share state and do apply. Because they bind for the first time, their defaults are raised to sit above the per-client limits instead of staying at values that were never enforced: `--inbound-rate-limit-rps` 10 to 100, `--max-concurrent` 10 to 64. An operator who had tuned either flag down should re-check it before upgrading. `--max-concurrent 0` now means unlimited, matching `--inbound-rate-limit-rps`. Both limits have always worked on stdio.
+
+### Features
+
+- **http:** Key the inbound rate limit and concurrency by client ([#212](https://github.com/joshrotenberg/cratesio-mcp/pull/212)). On a shared instance nothing stopped one caller looping requests from crowding out every other client. Requests are now rate- and concurrency-limited per originating client, 10 per second and 8 in flight by default. A request over a limit waits up to `--per-client-max-wait-ms` (500) for budget before being refused with JSON-RPC `-32050`, whose `data.kind` names which limit it hit, so an agent firing several tool calls in parallel is queued rather than failed. The client is keyed on the TCP peer address unless `--client-ip-header` names a header; that flag is empty by default, because a header is only trustworthy when something in front of the server sets it on every request. HTTP transport only: stdio is one local client.
+- Pace upstream hosts and batch OSV audit queries ([#210](https://github.com/joshrotenberg/cratesio-mcp/pull/210)). Only crates.io requests were paced before; docs.rs downloads, OSV queries and the raw GitHub requests made while looking for a changelog went out as fast as callers asked. Each upstream host now has its own interval, shared by every session, configurable with `--docs-rs-rate-limit-ms`, `--osv-rate-limit-ms` and `--github-rate-limit-ms`. `audit_dependencies` sends one batched OSV query plus one detail request per distinct advisory, rather than one query per dependency, so a crate with 100 dependencies costs one request instead of 101.
+
+### Performance
+
+- **client:** Remember changelog locations and bound JSON bodies ([#215](https://github.com/joshrotenberg/cratesio-mcp/pull/215)). `get_crate_changelog` tried 8 filenames under 2 prefixes on every call, so a crate with no changelog cost 16 requests to GitHub each time. A probe result is now remembered for an hour: a repeat miss costs no requests, and a repeat hit costs one instead of up to nine. Separately, JSON response bodies are read through the same size-bounded reader as README and changelog bodies, capped at 32 MiB, which is more than fifty times the largest response crates.io actually serves.
+
+
+
 ## [0.6.1] - 2026-11-30
 
 ### Features
