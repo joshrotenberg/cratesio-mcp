@@ -81,7 +81,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 # Tower middleware (server only)
 tower = { version = "0.5", features = ["util", "timeout", "limit"], optional = true }
 # 0.7.1 adds SharedCacheLayer for cross-session cache sharing
-tower-resilience = { version = "0.7.1", default-features = false, features = ["bulkhead", "ratelimiter", "cache"], optional = true }
+tower-resilience = { version = "0.13.0", default-features = false, features = ["bulkhead", "ratelimiter", "cache"], optional = true }
 
 [dev-dependencies]
 jsonschema = { version = "0.49", default-features = false }

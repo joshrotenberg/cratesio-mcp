@@ -834,11 +834,6 @@ name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "hashbrown"
@@ -1278,11 +1273,11 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lru"
-version = "0.16.3"
+version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1dc47f592c06f33f8e3aea9591776ec7c9f9e4124778ff8a3c3b87159f7e593"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -2394,9 +2389,9 @@ dependencies = [
 
 [[package]]
 name = "tower-resilience"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af55bbfc85d51d7578e11ad5b48e842452caf19a11e7ea477cc5e5c2381eea8"
+checksum = "54265ff304016b7ed75bb75dc8c57f23864b5d91f00157ed127aded6b67a4023"
 dependencies = [
  "tower-resilience-bulkhead",
  "tower-resilience-cache",
@@ -2406,37 +2401,35 @@ dependencies = [
 
 [[package]]
 name = "tower-resilience-bulkhead"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "723c6c0b25694eaa40af32c9409f6c2d171bf53b9aba8a845b838640fb58eb29"
+checksum = "aab6c31f6baa8286f315b212f0ea8cdfd8ee6116c1b331773785259be9c6cd44"
 dependencies = [
  "futures",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
- "tower-layer",
  "tower-resilience-core",
- "tower-service",
 ]
 
 [[package]]
 name = "tower-resilience-cache"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "010d08dda444a0c48a62db15346836dd6225af14cecf213caf7546a48b08103d"
+checksum = "eb6bcc535572a37ebc121218ed29ba4ca467e9cdd3e27d4100143e1806c705ba"
 dependencies = [
  "futures",
  "lru",
- "tokio",
  "tower",
  "tower-resilience-core",
 ]
 
 [[package]]
 name = "tower-resilience-core"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "834127da5bb39026546c11019a09aa6acd1ce0c1389a30ff8a6323615f9827eb"
+checksum = "25eeb90521cdd34e4ed4ba21b5492311393eac927b015ca78c94658e13f5d137"
 dependencies = [
  "thiserror",
  "tokio",
@@ -2444,11 +2437,12 @@ dependencies = [
 
 [[package]]
 name = "tower-resilience-ratelimiter"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de3f19eb24324e502e4d77673da45d76809ebf11fe1b6cee61f9397d3c45e251"
+checksum = "f8f3f327e61f8a0bfc959c17d4487df29f1a1186a769111577a79a0281cd6de3"
 dependencies = [
  "futures",
+ "thiserror",
  "tokio",
  "tower",
  "tower-resilience-core",

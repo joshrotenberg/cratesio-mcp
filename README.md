@@ -255,14 +255,19 @@ keep one caller's traffic to itself. A refused request gets JSON-RPC error
 | `--per-client-max-concurrent` | `8` | Requests one client may have in flight. `0` disables. |
 | `--per-client-max-wait-ms` | `500` | How long a request waits for budget before being refused. `0` refuses at once. |
 | `--client-ip-header` | *(empty)* | Header naming the client. Empty keys on the TCP peer address. |
-| `--inbound-rate-limit-rps` | `10` | Intended ceiling across all clients. `0` disables. See the note below. |
-| `--max-concurrent` | `10` | Intended in-flight ceiling across all clients. See the note below. |
+| `--inbound-rate-limit-rps` | `100` | Requests per second across all clients together. `0` disables. |
+| `--max-concurrent` | `64` | Requests in flight across all clients together. `0` disables. |
 
-> **Note:** the two across-all-clients limits currently have no effect on the
-> HTTP transport. Their middleware is rebuilt per request, so each request
-> meets a fresh allowance. They work on stdio. Tracked in
-> [#213](https://github.com/joshrotenberg/cratesio-mcp/issues/213); the
-> per-client limits above are unaffected and do apply.
+The two across-all-clients limits are a backstop, not the main control. They
+sit well above the per-client limits on purpose: an aggregate limit set near
+observed traffic rejects real users rather than abusers, and it is the
+per-client limits that keep one caller from crowding out the rest. A request
+refused by either gets JSON-RPC error `-32603`.
+
+Before [#213](https://github.com/joshrotenberg/cratesio-mcp/issues/213) these
+two had no effect at all on the HTTP transport, because their middleware was
+rebuilt per request and each request met a fresh allowance. They have always
+worked on stdio.
 
 `--client-ip-header` is empty by default on purpose. A header is only
 trustworthy when something in front of this server sets it on every request; on
