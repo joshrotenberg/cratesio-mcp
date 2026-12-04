@@ -32,7 +32,9 @@ use tower::{Layer, Service, ServiceBuilder};
 use tower_mcp::error::JsonRpcError;
 use tower_mcp::protocol::{CallToolParams, McpRequest};
 use tower_mcp::router::{RouterRequest, RouterResponse};
+use tower_resilience::bulkhead::BulkheadLayer;
 use tower_resilience::cache::SharedCacheLayer;
+use tower_resilience::ratelimiter::RateLimiterLayer;
 
 /// The response cache layer on its own, without the correlation-id repair.
 ///
@@ -42,6 +44,86 @@ pub type ResponseCache = SharedCacheLayer<RouterRequest, String, RouterResponse>
 
 /// The cache and its repair as one layer, cache innermost.
 pub type ResponseCacheStack = Stack<ResponseCache, Stack<RestoreRequestIdLayer, Identity>>;
+
+/// The two across-all-clients limits as one layer, rate limit outermost.
+pub type GlobalLimitStack = Stack<BulkheadLayer, Stack<RateLimiterLayer, Identity>>;
+
+/// How long a request waits for global budget before being refused.
+///
+/// Matches the per-client wait, so a burst meets one queue rather than two
+/// with different patience.
+pub const GLOBAL_MAX_WAIT: Duration = Duration::from_millis(500);
+
+/// The global rate limit and concurrency cap, over state shared by every
+/// request.
+///
+/// Both are built with `build_with_handle`, never `build`. That is the only
+/// constructor that stores the limiter and the semaphore in the layer, so
+/// `layer()` clones a handle to one shared bucket. `build()` leaves each
+/// `layer()` call to construct its own, and tower-mcp's HTTP transport calls
+/// `layer()` once per request, so every request met a full allowance and
+/// neither limit ever applied (#213). The same trap caught the response cache
+/// in a different form, and it is why [`ClientThrottleLayer`] keeps its state
+/// in the layer too.
+///
+/// The two come back as one layer so the HTTP transport cannot be handed a
+/// correctly shared rate limit and an unshared bulkhead by accident.
+///
+/// `rate_limit_rps` and `max_concurrent` are permit counts, not raw flag
+/// values: 0 means "refuse everything" to both layers, so a caller wanting no
+/// limit passes a large number. See `inbound_limit` and `concurrency_limit`
+/// in `main.rs`.
+pub fn global_limits(
+    rate_limit_rps: usize,
+    max_concurrent: usize,
+) -> Result<GlobalLimitStack, String> {
+    let (rate_limiter, _handle) = RateLimiterLayer::builder()
+        .limit_for_period(rate_limit_rps)
+        .refresh_period(Duration::from_secs(1))
+        .timeout_duration(GLOBAL_MAX_WAIT)
+        .build_with_handle()
+        .map_err(|e| format!("global rate limit is unusable: {e}"))?;
+
+    let (bulkhead, _handle) = BulkheadLayer::builder()
+        .max_concurrent_calls(max_concurrent)
+        .max_wait_duration(GLOBAL_MAX_WAIT)
+        .build_with_handle()
+        .map_err(|e| format!("global concurrency limit is unusable: {e}"))?;
+
+    Ok(ServiceBuilder::new()
+        .layer(rate_limiter)
+        .layer(bulkhead)
+        .into_inner())
+}
+
+/// The same two limits with per-request state, which is to say no limits at
+/// all on the HTTP transport.
+///
+/// Exists only so the test that pins #213 can build the broken shape. Nothing
+/// else should call it.
+#[doc(hidden)]
+pub fn global_limits_unshared(
+    rate_limit_rps: usize,
+    max_concurrent: usize,
+) -> Result<GlobalLimitStack, String> {
+    let rate_limiter = RateLimiterLayer::builder()
+        .limit_for_period(rate_limit_rps)
+        .refresh_period(Duration::from_secs(1))
+        .timeout_duration(GLOBAL_MAX_WAIT)
+        .build()
+        .map_err(|e| format!("global rate limit is unusable: {e}"))?;
+
+    let bulkhead = BulkheadLayer::builder()
+        .max_concurrent_calls(max_concurrent)
+        .max_wait_duration(GLOBAL_MAX_WAIT)
+        .build()
+        .map_err(|e| format!("global concurrency limit is unusable: {e}"))?;
+
+    Ok(ServiceBuilder::new()
+        .layer(rate_limiter)
+        .layer(bulkhead)
+        .into_inner())
+}
 
 /// Cache key for a router request.
 ///

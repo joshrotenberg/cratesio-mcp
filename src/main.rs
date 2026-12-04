@@ -12,8 +12,6 @@ use tower_mcp::protocol::{
     CacheScope, CompleteParams, CompleteResult, Completion, CompletionReference, DeprecationInfo,
 };
 use tower_mcp::{HttpTransport, McpRouter, McpTracingLayer, StdioTransport};
-use tower_resilience::bulkhead::BulkheadLayer;
-use tower_resilience::ratelimiter::RateLimiterLayer;
 
 mod plugin;
 
@@ -548,25 +546,13 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
     match args.transport {
         Transport::Stdio => {
             tracing::info!("Serving over stdio");
-            // build_with_handle, never build: it is the only constructor
-            // that stores the limiter in the layer, so every layer() call
-            // clones a handle to one shared bucket. build() leaves the layer
-            // to construct a bucket inside layer(), and tower-mcp's HTTP
-            // transport calls layer() once per request, so each request met a
-            // full allowance and the limit never applied (#213).
-            let (rate_limiter, _rate_limiter) = RateLimiterLayer::builder()
-                .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
-                .refresh_period(Duration::from_secs(1))
-                .timeout_duration(Duration::from_millis(500))
-                .build_with_handle()
-                .map_err(|e| format!("--inbound-rate-limit-rps is unusable: {e}"))?;
-
-            // Shared semaphore, for the reason given above the rate limiter.
-            let (bulkhead, _bulkhead) = BulkheadLayer::builder()
-                .max_concurrent_calls(concurrency_limit(args.max_concurrent))
-                .max_wait_duration(Duration::from_millis(500))
-                .build_with_handle()
-                .map_err(|e| format!("--max-concurrent is unusable: {e}"))?;
+            // These limits always worked on stdio, where the stack is built
+            // once. They are built the same way as on HTTP so there is one
+            // construction to keep right. See middleware::global_limits.
+            let global_limits = middleware::global_limits(
+                inbound_limit(args.inbound_rate_limit_rps),
+                concurrency_limit(args.max_concurrent),
+            )?;
 
             // No per-client throttle here: stdio is one local client, so
             // there is nobody to be fair to.
@@ -575,8 +561,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                     .layer(TimeoutLayer::new(Duration::from_secs(
                         args.request_timeout_secs,
                     )))
-                    .layer(rate_limiter)
-                    .layer(bulkhead)
+                    .layer(global_limits)
                     .into_inner(),
             );
             transport.run().await?;
@@ -604,6 +589,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 cache_ttl_secs = args.cache_ttl_secs,
                 cache_max_size = args.cache_max_size,
                 inbound_rate_limit_rps = args.inbound_rate_limit_rps,
+                max_concurrent = args.max_concurrent,
                 per_client_rate_limit_rps = args.per_client_rate_limit_rps,
                 per_client_max_concurrent = args.per_client_max_concurrent,
                 per_client_max_wait_ms = args.per_client_max_wait_ms,
@@ -613,12 +599,14 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 "Serving over HTTP"
             );
 
-            // Build tower middleware stack for request protection:
+            // Build tower middleware stack for request protection, outermost
+            // first:
             //
-            // 1. TimeoutLayer - Request timeout protection
-            // 2. RateLimiterLayer - Limits requests per second (token bucket)
-            // 3. BulkheadLayer - Limits concurrent in-flight requests
-            // 4. CacheLayer - Response caching for tool calls (optional)
+            // 1. TimeoutLayer         - request timeout
+            // 2. ClientThrottleLayer  - per-client rate and concurrency (#208)
+            // 3. global_limits        - rate and concurrency across all
+            //                           clients together (#213)
+            // 4. response_cache_stack - tool-call response cache (optional)
             //
             // These layers compose naturally with tower-mcp's Service implementation.
             // The HTTP transport's CatchError wrapper converts middleware errors
@@ -631,18 +619,14 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             // Note: CircuitBreakerLayer could be added for downstream service failures
             // (e.g., crates.io API), but McpRouter returns Infallible so the breaker
             // would need a custom failure classifier to inspect response content.
-            // build_with_handle, never build: it is the only constructor
-            // that stores the limiter in the layer, so every layer() call
-            // clones a handle to one shared bucket. build() leaves the layer
-            // to construct a bucket inside layer(), and tower-mcp's HTTP
-            // transport calls layer() once per request, so each request met a
-            // full allowance and the limit never applied (#213).
-            let (rate_limiter, _rate_limiter) = RateLimiterLayer::builder()
-                .limit_for_period(inbound_limit(args.inbound_rate_limit_rps))
-                .refresh_period(Duration::from_secs(1))
-                .timeout_duration(Duration::from_millis(500))
-                .build_with_handle()
-                .map_err(|e| format!("--inbound-rate-limit-rps is unusable: {e}"))?;
+
+            // One layer, over state shared by every request. The HTTP
+            // transport rebuilds this stack per request, so a limiter that
+            // built its state in layer() never limited anything (#213).
+            let global_limits = middleware::global_limits(
+                inbound_limit(args.inbound_rate_limit_rps),
+                concurrency_limit(args.max_concurrent),
+            )?;
 
             // Per-client limits, keyed by ClientKey. This sits OUTSIDE the
             // global limiter and bulkhead below: keyed limiting placed
@@ -655,13 +639,6 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 max_wait: Duration::from_millis(args.per_client_max_wait_ms),
                 ..ClientThrottleConfig::default()
             });
-
-            // Shared semaphore, for the reason given above the rate limiter.
-            let (bulkhead, _bulkhead) = BulkheadLayer::builder()
-                .max_concurrent_calls(concurrency_limit(args.max_concurrent))
-                .max_wait_duration(Duration::from_millis(500))
-                .build_with_handle()
-                .map_err(|e| format!("--max-concurrent is unusable: {e}"))?;
 
             // Response caching for tool calls, plus the correlation-id repair
             // that a shared response cache needs. One store is shared across
@@ -682,8 +659,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                     args.request_timeout_secs,
                 )))
                 .layer(client_throttle)
-                .layer(rate_limiter)
-                .layer(bulkhead);
+                .layer(global_limits);
 
             // Conditionally add cache layer.
             // Optional sessions (clients that don't carry mcp-session-id, e.g.

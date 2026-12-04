@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use axum::{body::Body, http::HeaderName, http::Request};
 use cratesio_mcp::middleware::{
-    ClientKey, ClientThrottleConfig, ClientThrottleLayer, FLY_CLIENT_IP_HEADER, client_key,
-    response_cache, response_cache_stack,
+    ClientKey, ClientThrottleConfig, ClientThrottleLayer, FLY_CLIENT_IP_HEADER, GlobalLimitStack,
+    client_key, global_limits, global_limits_unshared, response_cache, response_cache_stack,
 };
 use cratesio_mcp::{prompts, resources, state::AppState, tools};
 use serde_json::json;
@@ -1941,4 +1941,149 @@ async fn a_refused_request_answers_the_id_that_asked() {
     let refused = list_tools_as(&app, client, 4242).await;
     assert_eq!(refused["id"], 4242);
     assert_eq!(refused["error"]["code"], -32050);
+}
+
+// ── Global limits across all clients (#213) ────────────────────────────────
+//
+// No unit test can see this one. The defect was that tower-mcp's HTTP
+// transport stores a layer factory and runs it per request, so a layer that
+// built its state inside `layer()` handed every request a fresh, full
+// allowance. The rebuild only happens when a real HTTP request arrives, so
+// the bug is invisible to anything that drives the service directly.
+//
+// Nor can a limit of 0 see it: a freshly built limiter with zero permits
+// refuses exactly as a shared one would. These tests use a limit of 1, which
+// is the smallest value that can tell the two apart.
+
+/// Production wiring, minus the per-client throttle so only the global
+/// limits can refuse anything.
+fn globally_limited_app(server: &MockServer, limits: GlobalLimitStack) -> axum::Router {
+    HttpTransport::new(test_router(test_state(server)))
+        .disable_origin_validation()
+        .layer(ServiceBuilder::new().layer(limits).into_inner())
+        .into_router()
+}
+
+/// Like `call_search`, but does not assert a successful status: a refused
+/// request is exactly what some of these tests are looking for.
+async fn try_call_search(app: &axum::Router) -> serde_json::Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "search_crates", "arguments": {"query": "mcp"}},
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+
+    let response = app.clone().oneshot(request).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// #213 itself. Four requests from four clients against a limit of one per
+/// second: the limit is across all clients together, so most must be refused.
+#[tokio::test]
+async fn the_global_rate_limit_applies_across_requests() {
+    let server = MockServer::start().await;
+    let app = globally_limited_app(&server, global_limits(1, 64).unwrap());
+
+    let mut served = 0;
+    let mut refused = 0;
+    for id in 1..=4 {
+        let response = list_tools_as(&app, &format!("198.51.100.{id}"), id).await;
+        if response.get("result").is_some() {
+            served += 1;
+        } else {
+            refused += 1;
+        }
+    }
+
+    assert!(
+        refused > 0,
+        "a limit of 1 rps served all {served} requests, which is #213"
+    );
+    assert!(served > 0, "the first request must get through");
+}
+
+/// Pins the defect, so the shared construction cannot be undone quietly.
+///
+/// `global_limits_unshared` builds the two layers the way the code did
+/// before this fix. If a future tower-resilience makes `build()` share state
+/// too, this test fails and `global_limits_unshared` can go.
+#[tokio::test]
+async fn without_shared_state_the_global_rate_limit_never_applies() {
+    let server = MockServer::start().await;
+    let app = globally_limited_app(&server, global_limits_unshared(1, 64).unwrap());
+
+    for id in 1..=4 {
+        let response = list_tools_as(&app, &format!("198.51.100.{id}"), id).await;
+        assert!(
+            response.get("result").is_some(),
+            "request {id} should meet a fresh allowance, which is the bug in #213: {response}"
+        );
+    }
+}
+
+/// The concurrency half. One permit, two overlapping calls against an
+/// upstream slow enough that the first still holds its permit when the
+/// second runs out of patience.
+#[tokio::test]
+async fn overlapping_calls_trip_the_global_concurrency_cap() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(SEARCH_JSON, "application/json")
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&server)
+        .await;
+
+    // Rate limit far out of the way, so only the one permit can refuse.
+    let app = globally_limited_app(&server, global_limits(1_000_000, 1).unwrap());
+
+    let (first, second) = tokio::join!(try_call_search(&app), try_call_search(&app));
+
+    let outcomes = [&first, &second];
+    let refused = outcomes.iter().filter(|r| r.get("error").is_some()).count();
+    assert_eq!(
+        refused, 1,
+        "exactly one of two overlapping calls should be refused by a cap of 1, got {first} and {second}"
+    );
+}
+
+/// Same shape, unshared: each request gets its own semaphore, so a cap of
+/// one never refuses anything.
+#[tokio::test]
+async fn without_shared_state_the_concurrency_cap_never_applies() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/crates"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(SEARCH_JSON, "application/json")
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&server)
+        .await;
+
+    let app = globally_limited_app(&server, global_limits_unshared(1_000_000, 1).unwrap());
+
+    let (first, second) = tokio::join!(try_call_search(&app), try_call_search(&app));
+
+    for response in [&first, &second] {
+        assert!(
+            response.get("result").is_some(),
+            "a per-request semaphore refuses nothing, which is the bug in #213: {response}"
+        );
+    }
 }
