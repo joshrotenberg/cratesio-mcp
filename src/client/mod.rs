@@ -43,6 +43,26 @@ pub use validate::InvalidInput;
 /// memory use from an oversized or malicious response.
 const MAX_TEXT_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Maximum size in bytes for a JSON response body.
+///
+/// crates.io is a trusted upstream and its large responses are legitimate,
+/// so this bounds memory rather than filtering anything. The limit is set
+/// from the largest real responses, measured 2026-12-03: `syn`'s version
+/// list is 590 KB, `windows-sys` 519 KB, `tokio` 453 KB, `serde` 437 KB,
+/// and `serde`'s reverse dependencies at `per_page=100` are 198 KB. 32 MiB
+/// is more than fifty times the largest of those, so no genuine response
+/// comes near it.
+const MAX_JSON_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Largest real crates.io JSON response measured, 2026-12-03: `syn`'s
+/// version list.
+const LARGEST_OBSERVED_JSON_BYTES: u64 = 590 * 1024;
+
+/// The cap must stay far above real traffic rather than near it. A change
+/// that tightens it toward what crates.io actually serves stops the build
+/// instead of starting to reject genuine responses in production.
+const _: () = assert!(MAX_JSON_RESPONSE_BYTES > LARGEST_OBSERVED_JSON_BYTES * 50);
+
 /// Largest page size crates.io serves. A larger `per_page` is clamped to it
 /// rather than sent, since crates.io rejects it.
 pub const MAX_PER_PAGE: u64 = 100;
@@ -91,6 +111,39 @@ pub(crate) async fn read_prefix(
     Ok((buf, false))
 }
 
+/// Read a whole response body, refusing one larger than `limit`.
+///
+/// Checks the declared length first, then caps the actual read, because
+/// `Content-Length` may be absent or understated.
+pub(crate) async fn read_bounded(
+    mut resp: reqwest::Response,
+    path: &str,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    let too_large = |size| Error::ResponseTooLarge {
+        path: path.to_string(),
+        size,
+        limit,
+    };
+
+    if let Some(len) = resp.content_length()
+        && len > limit
+    {
+        return Err(too_large(len));
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let total = buf.len() as u64 + chunk.len() as u64;
+        if total > limit {
+            return Err(too_large(total));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
 /// The text of an upstream error body, capped at [`MAX_ERROR_BODY_BYTES`].
 pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
     match read_prefix(resp, MAX_ERROR_BODY_BYTES).await {
@@ -135,6 +188,11 @@ pub struct CratesIoClient {
     throttle: Throttle,
     /// Paces raw GitHub requests made by `fetch_changelog`.
     pub(crate) github_throttle: Throttle,
+    /// Where each crate's changelog was last found, or that it had none, so
+    /// a repeat lookup does not re-probe every candidate filename (#207).
+    pub(crate) changelog_probes: changelog::ChangelogProbes,
+    /// How long a [`changelog_probes`](Self::changelog_probes) entry is kept.
+    pub(crate) changelog_probe_ttl: Duration,
     auth: Option<Auth>,
     max_retries: u32,
     initial_backoff: Duration,
@@ -163,6 +221,8 @@ impl CratesIoClient {
             github_raw_base_url: "https://raw.githubusercontent.com".to_string(),
             throttle: Throttle::new(rate_limit),
             github_throttle: Throttle::new(throttle::DEFAULT_GITHUB_RAW_INTERVAL),
+            changelog_probes: changelog::ChangelogProbes::default(),
+            changelog_probe_ttl: changelog::DEFAULT_PROBE_TTL,
             auth: None,
             max_retries: 3,
             initial_backoff: Duration::from_millis(500),
@@ -188,6 +248,16 @@ impl CratesIoClient {
     /// Override the base URL used for raw GitHub content (for testing).
     pub fn with_github_raw_url(mut self, url: &str) -> Self {
         self.github_raw_base_url = url.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Set how long a resolved changelog location is remembered (default
+    /// [`DEFAULT_PROBE_TTL`](changelog::DEFAULT_PROBE_TTL)). Zero remembers
+    /// nothing.
+    ///
+    /// Returns `self` for builder-style chaining.
+    pub fn with_changelog_probe_ttl(mut self, ttl: Duration) -> Self {
+        self.changelog_probe_ttl = ttl;
         self
     }
 
@@ -326,7 +396,7 @@ impl CratesIoClient {
     /// GET a JSON resource.
     pub(crate) async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         let resp = self.send(path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// GET a JSON resource with query parameters.
@@ -336,40 +406,29 @@ impl CratesIoClient {
         query: &[(String, String)],
     ) -> Result<T, Error> {
         let resp = self.send_query(path, query).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// GET a text resource (e.g. readme), bounded to [`MAX_TEXT_RESPONSE_BYTES`]
     /// so an oversized or malicious response cannot exhaust memory.
     pub(crate) async fn get_text(&self, path: &str) -> Result<String, Error> {
-        let mut resp = self.send(path).await?;
+        let body = read_bounded(self.send(path).await?, path, MAX_TEXT_RESPONSE_BYTES).await?;
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
 
-        // Reject early if the server declares an oversized body.
-        if let Some(len) = resp.content_length()
-            && len > MAX_TEXT_RESPONSE_BYTES
-        {
-            return Err(Error::ResponseTooLarge {
-                path: path.to_string(),
-                size: len,
-                limit: MAX_TEXT_RESPONSE_BYTES,
-            });
-        }
-
-        // Content-Length may be absent or understated, so cap the actual read.
-        let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            let total = buf.len() as u64 + chunk.len() as u64;
-            if total > MAX_TEXT_RESPONSE_BYTES {
-                return Err(Error::ResponseTooLarge {
-                    path: path.to_string(),
-                    size: total,
-                    limit: MAX_TEXT_RESPONSE_BYTES,
-                });
-            }
-            buf.extend_from_slice(&chunk);
-        }
-
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+    /// Deserialize a JSON response body, bounded to
+    /// [`MAX_JSON_RESPONSE_BYTES`].
+    ///
+    /// Every JSON read in this module goes through here rather than
+    /// `resp.json()`, which buffers whatever the upstream sends. README and
+    /// changelog reads have been bounded since #204; this closes the JSON
+    /// endpoints, which are the ones that carry megabytes in normal use.
+    pub(crate) async fn json_body<T: DeserializeOwned>(
+        resp: reqwest::Response,
+        path: &str,
+    ) -> Result<T, Error> {
+        let body = read_bounded(resp, path, MAX_JSON_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice(&body)?)
     }
 
     // ── Authenticated HTTP helpers ──────────────────────────────────────
@@ -406,7 +465,7 @@ impl CratesIoClient {
     /// GET a JSON resource with authentication.
     pub(crate) async fn get_json_auth<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         let resp = self.send_auth(path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// GET a JSON resource with query params and authentication.
@@ -416,7 +475,7 @@ impl CratesIoClient {
         query: &[(String, String)],
     ) -> Result<T, Error> {
         let resp = self.send_query_auth(path, query).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// PUT a JSON body and return a deserialized response. Requires auth.
@@ -436,7 +495,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// PUT a JSON body, expecting no meaningful response body. Requires auth.
@@ -471,7 +530,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// PUT with no body, returning deserialized JSON. No auth.
@@ -480,7 +539,7 @@ impl CratesIoClient {
         let url = format!("{}{}", self.base_url, path);
         let resp = self.http.put(&url).send().await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// DELETE and return a deserialized JSON response. Requires auth.
@@ -495,7 +554,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// DELETE with a JSON body and return deserialized response. Requires auth.
@@ -515,7 +574,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// DELETE expecting no response body (just check status). Requires auth.
@@ -567,7 +626,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// POST a JSON body and return deserialized response. Requires auth.
@@ -587,7 +646,7 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// POST a JSON body without authentication and return deserialized response.
@@ -600,7 +659,7 @@ impl CratesIoClient {
         let url = format!("{}{}", self.base_url, path);
         let resp = self.http.post(&url).json(body).send().await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 
     /// PUT raw bytes with a custom content type and return deserialized JSON. Requires auth.
@@ -622,6 +681,6 @@ impl CratesIoClient {
             .send()
             .await?;
         let resp = Self::check_status(resp, path).await?;
-        Ok(resp.json().await?)
+        Self::json_body(resp, path).await
     }
 }
