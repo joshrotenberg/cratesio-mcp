@@ -349,15 +349,26 @@ pub struct ClientThrottleConfig {
     /// Hard cap on tracked clients, so a flood of distinct keys cannot grow
     /// the map without bound.
     pub max_keys: usize,
+    /// How long a request waits for budget before being refused.
+    ///
+    /// Refusing the instant a limit is reached is the wrong shape for an MCP
+    /// client: agents routinely fire several tool calls in parallel, and a
+    /// graph-walking tool can hold a slot for tens of seconds, so a normal
+    /// burst would fail outright. Waiting lets a burst through while a
+    /// sustained excess is still refused, which is what the global bulkhead
+    /// and rate limiter already do (`max_wait_duration` / `timeout_duration`,
+    /// both 500 ms). `Duration::ZERO` refuses at once.
+    pub max_wait: Duration,
 }
 
 impl Default for ClientThrottleConfig {
     fn default() -> Self {
         Self {
-            rate_limit_rps: 5,
-            max_concurrent: 4,
+            rate_limit_rps: 10,
+            max_concurrent: 8,
             idle_eviction: Duration::from_secs(300),
             max_keys: 10_000,
+            max_wait: Duration::from_millis(500),
         }
     }
 }
@@ -535,12 +546,14 @@ impl Buckets {
 pub struct ClientThrottleLayer {
     buckets: Arc<Mutex<Buckets>>,
     enabled: bool,
+    max_wait: Duration,
 }
 
 impl ClientThrottleLayer {
     pub fn new(config: ClientThrottleConfig) -> Self {
         Self {
             enabled: config.is_enabled(),
+            max_wait: config.max_wait,
             buckets: Arc::new(Mutex::new(Buckets::new(config, Instant::now()))),
         }
     }
@@ -549,11 +562,17 @@ impl ClientThrottleLayer {
 impl<S> Layer<S> for ClientThrottleLayer {
     type Service = ClientThrottle<S>;
 
+    /// The state lives in the layer and only the `Arc` is cloned here.
+    /// tower-mcp's HTTP transport rebuilds the middleware stack for every
+    /// request, so a layer that built its state in `layer()` would hand each
+    /// request a fresh, empty allowance and never limit anything. That is
+    /// issue #213, and it is what the global limiters do today.
     fn layer(&self, inner: S) -> Self::Service {
         ClientThrottle {
             inner,
             buckets: Arc::clone(&self.buckets),
             enabled: self.enabled,
+            max_wait: self.max_wait,
         }
     }
 }
@@ -564,7 +583,17 @@ pub struct ClientThrottle<S> {
     inner: S,
     buckets: Arc<Mutex<Buckets>>,
     enabled: bool,
+    max_wait: Duration,
 }
+
+/// How often a waiting request re-checks for budget.
+///
+/// Polling rather than being woken: a token arrives on a clock and a slot
+/// frees when some other request finishes, so there is nothing single to
+/// wait on without giving every key its own semaphore and timer. A wait
+/// costs at most 25 wakeups and is paid only by requests already over a
+/// limit. The trade is that waiters are not served in order.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Returns a client's in-flight slot when the request finishes, however it
 /// finishes.
@@ -597,7 +626,7 @@ fn lock_recovering(buckets: &Arc<Mutex<Buckets>>) -> MutexGuard<'_, Buckets> {
 
 impl<S> Service<RouterRequest> for ClientThrottle<S>
 where
-    S: Service<RouterRequest, Response = RouterResponse>,
+    S: Service<RouterRequest, Response = RouterResponse> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
     type Response = RouterResponse;
@@ -622,33 +651,54 @@ where
             return Box::pin(future);
         };
 
-        // The lock is held for this bookkeeping alone and never across an
-        // await, so a slow inner service cannot block other clients' checks.
-        let outcome = lock_recovering(&self.buckets).try_acquire(&key, Instant::now());
+        // Take the service `poll_ready` made ready and leave a clone in its
+        // place, the usual tower pattern for middleware that must await
+        // before calling inner: using `self.inner` after the await below
+        // would carry a readiness reservation across a suspension point.
+        let ready = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, ready);
 
-        if let Err(throttled) = outcome {
-            tracing::debug!(
-                client = %key,
-                ?throttled,
-                "refused a request over a per-client limit"
-            );
-            let id = req.id.clone();
-            let error = throttled.to_json_rpc_error();
-            return Box::pin(async move {
-                Ok(RouterResponse {
-                    id,
-                    inner: Err(error),
-                })
-            });
-        }
+        let buckets = Arc::clone(&self.buckets);
+        let max_wait = self.max_wait;
 
-        let guard = InFlightGuard {
-            buckets: Arc::clone(&self.buckets),
-            key,
-        };
-        let future = self.inner.call(req);
         Box::pin(async move {
-            let response = future.await;
+            let deadline = Instant::now() + max_wait;
+
+            let outcome = loop {
+                // The lock is taken for this bookkeeping alone and dropped
+                // before every await, so a waiting request never blocks
+                // another client's check.
+                let now = Instant::now();
+                let attempt = lock_recovering(&buckets).try_acquire(&key, now);
+
+                match attempt {
+                    Ok(()) => break Ok(()),
+                    Err(throttled) if now >= deadline => break Err(throttled),
+                    Err(_) => {
+                        let remaining = deadline.saturating_duration_since(now);
+                        tokio::time::sleep(remaining.min(WAIT_POLL_INTERVAL)).await;
+                    }
+                }
+            };
+
+            if let Err(throttled) = outcome {
+                tracing::debug!(
+                    client = %key,
+                    ?throttled,
+                    waited_ms = max_wait.as_millis(),
+                    "refused a request over a per-client limit"
+                );
+                return Ok(RouterResponse {
+                    id: req.id,
+                    inner: Err(throttled.to_json_rpc_error()),
+                });
+            }
+
+            let guard = InFlightGuard {
+                buckets: Arc::clone(&buckets),
+                key,
+            };
+            let response = inner.call(req).await;
             drop(guard);
             response
         })
@@ -1085,16 +1135,20 @@ mod client_throttle_tests {
     use std::convert::Infallible;
 
     use serde_json::json;
+    use tower::util::BoxCloneService;
     use tower::{ServiceExt, service_fn};
     use tower_mcp::protocol::RequestId;
 
     use super::tests::{call_tool_request, call_tool_response};
     use super::*;
 
+    /// Instant refusal unless a test says otherwise, so the existing
+    /// assertions stay about the limits rather than about the wait.
     fn config(rate_limit_rps: u32, max_concurrent: u32) -> ClientThrottleConfig {
         ClientThrottleConfig {
             rate_limit_rps,
             max_concurrent,
+            max_wait: Duration::ZERO,
             ..ClientThrottleConfig::default()
         }
     }
@@ -1220,6 +1274,7 @@ mod client_throttle_tests {
                 max_concurrent: 0,
                 idle_eviction: Duration::from_secs(60),
                 max_keys: 1_000,
+                max_wait: Duration::ZERO,
             },
             base,
         );
@@ -1254,6 +1309,7 @@ mod client_throttle_tests {
                 max_concurrent: 0,
                 idle_eviction: Duration::from_secs(60),
                 max_keys: 1_000,
+                max_wait: Duration::ZERO,
             },
             base,
         );
@@ -1283,6 +1339,7 @@ mod client_throttle_tests {
                 max_concurrent: 0,
                 idle_eviction: Duration::from_secs(300),
                 max_keys: 4,
+                max_wait: Duration::ZERO,
             },
             base,
         );
@@ -1400,6 +1457,142 @@ mod client_throttle_tests {
         assert!(
             quiet.inner.is_ok(),
             "a second client is served while the first is being refused"
+        );
+    }
+
+    /// Boxed rather than `impl Service` so the future is nameably `Send`,
+    /// which `tokio::spawn` needs to run the burst genuinely in parallel.
+    fn waiting_service(
+        max_concurrent: u32,
+        max_wait: Duration,
+        work: Duration,
+    ) -> ClientThrottle<BoxCloneService<RouterRequest, RouterResponse, Infallible>> {
+        ClientThrottleLayer::new(ClientThrottleConfig {
+            rate_limit_rps: 0,
+            max_concurrent,
+            max_wait,
+            ..ClientThrottleConfig::default()
+        })
+        .layer(BoxCloneService::new(service_fn(
+            move |req: RouterRequest| async move {
+                tokio::time::sleep(work).await;
+                Ok::<_, Infallible>(call_tool_response(req.id))
+            },
+        )))
+    }
+
+    /// An MCP client firing several tool calls at once is ordinary, not
+    /// abuse, so a brief burst over the cap has to queue rather than fail.
+    #[tokio::test]
+    async fn a_short_parallel_burst_from_one_client_is_queued_not_refused() {
+        let service = waiting_service(2, Duration::from_millis(500), Duration::from_millis(50));
+
+        let mut tasks = Vec::new();
+        for id in 0..4 {
+            let mut service = service.clone();
+            tasks.push(tokio::spawn(async move {
+                service
+                    .ready()
+                    .await
+                    .expect("ready")
+                    .call(keyed_request(RequestId::Number(id), "198.51.100.1"))
+                    .await
+                    .expect("response")
+            }));
+        }
+
+        for task in tasks {
+            let response = task.await.expect("join");
+            assert!(
+                response.inner.is_ok(),
+                "a four-call burst at a cap of two must queue, not fail"
+            );
+        }
+    }
+
+    /// Waiting is bounded: a client holding a slot longer than the wait does
+    /// not get the next request queued forever.
+    #[tokio::test]
+    async fn a_sustained_excess_is_refused_once_the_wait_runs_out() {
+        let max_wait = Duration::from_millis(100);
+        let service = waiting_service(1, max_wait, Duration::from_secs(30));
+        let client = "198.51.100.1";
+
+        let mut holder = service.clone();
+        let held = tokio::spawn(async move {
+            holder
+                .ready()
+                .await
+                .expect("ready")
+                .call(keyed_request(RequestId::Number(1), client))
+                .await
+        });
+        // Let the first request take the only slot.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = Instant::now();
+        let mut service = service.clone();
+        let refused = service
+            .ready()
+            .await
+            .expect("ready")
+            .call(keyed_request(RequestId::Number(2), client))
+            .await
+            .expect("response");
+        let waited = started.elapsed();
+
+        held.abort();
+
+        let error = refused
+            .inner
+            .expect_err("the slot never frees, so it is refused");
+        assert_eq!(error.code, CLIENT_THROTTLED);
+        assert_eq!(refused.id, RequestId::Number(2));
+        assert!(
+            waited >= max_wait,
+            "it must have waited the full budget before refusing, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "and it must not have waited for the held request, waited {waited:?}"
+        );
+    }
+
+    /// A zero wait is the old behaviour, kept so an operator can turn
+    /// queueing off.
+    #[tokio::test]
+    async fn a_zero_wait_refuses_at_once() {
+        let service = waiting_service(1, Duration::ZERO, Duration::from_secs(30));
+        let client = "198.51.100.1";
+
+        let mut holder = service.clone();
+        let held = tokio::spawn(async move {
+            holder
+                .ready()
+                .await
+                .expect("ready")
+                .call(keyed_request(RequestId::Number(1), client))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = Instant::now();
+        let mut service = service.clone();
+        let refused = service
+            .ready()
+            .await
+            .expect("ready")
+            .call(keyed_request(RequestId::Number(2), client))
+            .await
+            .expect("response");
+        let waited = started.elapsed();
+
+        held.abort();
+
+        assert!(refused.inner.is_err());
+        assert!(
+            waited < Duration::from_millis(50),
+            "a zero wait must not queue, waited {waited:?}"
         );
     }
 

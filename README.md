@@ -251,8 +251,9 @@ keep one caller's traffic to itself. A refused request gets JSON-RPC error
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--per-client-rate-limit-rps` | `5` | Requests per second from any one client. `0` disables. |
-| `--per-client-max-concurrent` | `4` | Requests one client may have in flight. `0` disables. |
+| `--per-client-rate-limit-rps` | `10` | Requests per second from any one client. `0` disables. |
+| `--per-client-max-concurrent` | `8` | Requests one client may have in flight. `0` disables. |
+| `--per-client-max-wait-ms` | `500` | How long a request waits for budget before being refused. `0` refuses at once. |
 | `--client-ip-header` | *(empty)* | Header naming the client. Empty keys on the TCP peer address. |
 | `--inbound-rate-limit-rps` | `10` | Intended ceiling across all clients. `0` disables. See the note below. |
 | `--max-concurrent` | `10` | Intended in-flight ceiling across all clients. See the note below. |
@@ -277,6 +278,10 @@ Forwarded-for headers are commonly *appended* to rather than overwritten
 value arrives as `<what the client sent>, <what the proxy observed>`. Only the
 rightmost entry, and the last header line, is used: everything to its left is
 the client's to choose.
+
+A request over a limit waits up to `--per-client-max-wait-ms` for budget
+before being refused, so an agent firing several tool calls in parallel is
+queued rather than failed, while a sustained excess still gets `-32050`.
 
 IPv6 clients are keyed on their /64 prefix, not the full address: a single
 client is normally delegated a whole /64, so keying on the full address would

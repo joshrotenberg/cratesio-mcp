@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{body::Body, http::HeaderName, http::Request};
 use cratesio_mcp::middleware::{
@@ -1837,6 +1838,11 @@ fn throttled_app(server: &MockServer, rate_limit_rps: u32) -> axum::Router {
                 .layer(ClientThrottleLayer::new(ClientThrottleConfig {
                     rate_limit_rps,
                     max_concurrent: 0,
+                    // No queueing here. These tests are about the key
+                    // reaching the limiter at all, so a refusal should be
+                    // immediate and unambiguous; the wait that production
+                    // uses is covered by the unit tests in src/middleware.rs.
+                    max_wait: Duration::ZERO,
                     ..ClientThrottleConfig::default()
                 }))
                 .into_inner(),

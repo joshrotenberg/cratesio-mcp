@@ -166,17 +166,26 @@ struct Args {
     ///
     /// Without this, one caller looping requests fills the global budget and
     /// every other client is rejected. See issue #208.
-    #[arg(long, default_value = "5")]
+    #[arg(long, default_value = "10")]
     per_client_rate_limit_rps: u32,
 
     /// Requests any one client may have in flight at once (HTTP transport
     /// only). 0 disables the per-client concurrency cap.
     ///
     /// Matters more than the rate limit: a graph-walking tool can run for
-    /// tens of seconds, so a single client holding every slot of
-    /// --max-concurrent blocks everyone else for the duration.
-    #[arg(long, default_value = "4")]
+    /// tens of seconds, so a single client holding every slot blocks
+    /// everyone else for the duration.
+    #[arg(long, default_value = "8")]
     per_client_max_concurrent: u32,
+
+    /// How long a request waits for per-client budget before being refused
+    /// (HTTP transport only). 0 refuses the instant a limit is reached.
+    ///
+    /// Agents routinely fire several tool calls in parallel, so refusing at
+    /// once would fail ordinary bursts. This matches the wait the global
+    /// bulkhead and rate limiter already use.
+    #[arg(long, default_value = "500")]
+    per_client_max_wait_ms: u64,
 
     /// Header naming the originating client, used to key the per-client
     /// limits (HTTP transport only). Defaults to empty, which keys on the
@@ -585,6 +594,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
                 inbound_rate_limit_rps = args.inbound_rate_limit_rps,
                 per_client_rate_limit_rps = args.per_client_rate_limit_rps,
                 per_client_max_concurrent = args.per_client_max_concurrent,
+                per_client_max_wait_ms = args.per_client_max_wait_ms,
                 client_ip_header = client_ip_header
                     .as_ref()
                     .map_or("<peer address>", HeaderName::as_str),
@@ -623,6 +633,7 @@ async fn main() -> Result<(), tower_mcp::BoxError> {
             let client_throttle = ClientThrottleLayer::new(ClientThrottleConfig {
                 rate_limit_rps: args.per_client_rate_limit_rps,
                 max_concurrent: args.per_client_max_concurrent,
+                max_wait: Duration::from_millis(args.per_client_max_wait_ms),
                 ..ClientThrottleConfig::default()
             });
 
