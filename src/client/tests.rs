@@ -2295,3 +2295,94 @@ async fn overlong_search_query_makes_no_request() {
     assert_invalid_input(client.crates(query).await, "long query");
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
+
+// ── JSON response size bound (#209) ────────────────────────────────────────
+
+/// The JSON endpoints were the only unbounded reads left: `get_text` has
+/// been capped since #204 and docs.rs bodies have their own limit, but a
+/// JSON body went straight into `resp.json()`.
+#[tokio::test]
+async fn get_crate_rejects_an_oversized_json_response() {
+    let server = MockServer::start().await;
+    // One byte over the 32 MiB JSON cap. wiremock sends a Content-Length, so
+    // this is refused before any of the body is read.
+    let big = "a".repeat(32 * 1024 * 1024 + 1);
+
+    Mock::given(method("GET"))
+        .and(path("/crates/huge"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(big, "application/json"))
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server.uri());
+    let err = client.get_crate("huge").await.unwrap_err();
+
+    match err {
+        Error::ResponseTooLarge { path, size, limit } => {
+            assert_eq!(path, "/crates/huge");
+            assert_eq!(limit, 32 * 1024 * 1024);
+            assert!(size > limit, "size {size} should exceed limit {limit}");
+        }
+        other => panic!("expected ResponseTooLarge, got {other:?}"),
+    }
+}
+
+/// The limit is set from measurement, not taste. If a future change tightens
+/// it toward real traffic, this fails and says why.
+#[test]
+fn the_json_limit_clears_the_largest_real_response() {
+    // Largest crates.io JSON response measured 2026-12-03: syn's version
+    // list, 590 KB. See MAX_JSON_RESPONSE_BYTES.
+    const LARGEST_OBSERVED: u64 = 590 * 1024;
+    assert!(
+        super::MAX_JSON_RESPONSE_BYTES > LARGEST_OBSERVED * 50,
+        "the JSON cap must stay far above real traffic, not near it"
+    );
+}
+
+/// A body exactly at the limit is served, not refused. The two bounds run
+/// off the same comparison, so this pins the boundary for both.
+#[tokio::test]
+async fn a_body_exactly_at_the_limit_is_accepted() {
+    let server = MockServer::start().await;
+    let body = "a".repeat(1024);
+
+    Mock::given(method("GET"))
+        .and(path("/exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "text/plain"))
+        .mount(&server)
+        .await;
+
+    let resp = reqwest::get(format!("{}/exact", server.uri()))
+        .await
+        .unwrap();
+    let read = super::read_bounded(resp, "/exact", 1024).await.unwrap();
+
+    assert_eq!(read.len(), 1024);
+}
+
+/// One byte over is refused, with the declared size reported.
+#[tokio::test]
+async fn a_body_one_byte_over_the_limit_is_refused() {
+    let server = MockServer::start().await;
+    let body = "a".repeat(1025);
+
+    Mock::given(method("GET"))
+        .and(path("/over"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/plain"))
+        .mount(&server)
+        .await;
+
+    let resp = reqwest::get(format!("{}/over", server.uri()))
+        .await
+        .unwrap();
+    let err = super::read_bounded(resp, "/over", 1024).await.unwrap_err();
+
+    match err {
+        Error::ResponseTooLarge { size, limit, .. } => {
+            assert_eq!(limit, 1024);
+            assert_eq!(size, 1025);
+        }
+        other => panic!("expected ResponseTooLarge, got {other:?}"),
+    }
+}
