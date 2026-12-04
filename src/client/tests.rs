@@ -2327,19 +2327,6 @@ async fn get_crate_rejects_an_oversized_json_response() {
     }
 }
 
-/// The limit is set from measurement, not taste. If a future change tightens
-/// it toward real traffic, this fails and says why.
-#[test]
-fn the_json_limit_clears_the_largest_real_response() {
-    // Largest crates.io JSON response measured 2026-12-03: syn's version
-    // list, 590 KB. See MAX_JSON_RESPONSE_BYTES.
-    const LARGEST_OBSERVED: u64 = 590 * 1024;
-    assert!(
-        super::MAX_JSON_RESPONSE_BYTES > LARGEST_OBSERVED * 50,
-        "the JSON cap must stay far above real traffic, not near it"
-    );
-}
-
 /// A body exactly at the limit is served, not refused. The two bounds run
 /// off the same comparison, so this pins the boundary for both.
 #[tokio::test]

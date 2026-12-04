@@ -1,5 +1,9 @@
 //! Changelog fetching from GitHub repositories.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use super::{CratesIoClient, Error, MAX_TEXT_RESPONSE_BYTES};
 
 /// The result of a changelog fetch attempt.
@@ -14,6 +18,98 @@ pub enum ChangelogResult {
     NotGitHub { url: String },
     /// Repository is on GitHub but no changelog file was found.
     NotFound,
+}
+
+/// How long a resolved changelog location is remembered.
+///
+/// A changelog is added or renamed rarely, and being wrong costs one wasted
+/// request followed by a fresh probe, so this is generous.
+pub const DEFAULT_PROBE_TTL: Duration = Duration::from_secs(3600);
+
+/// Hard cap on remembered crates, so a flood of distinct lookups cannot grow
+/// the map without bound.
+const PROBE_MAX_ENTRIES: usize = 1024;
+
+/// What a probe found: the matched path, or `None` for a repository with no
+/// changelog under any candidate name.
+#[derive(Clone, Debug)]
+struct Probe {
+    path: Option<String>,
+    at: Instant,
+}
+
+/// Remembered probe results, keyed by `(owner, repo, crate name)`.
+///
+/// The crate name has to be part of the key. The candidate paths include
+/// `<crate name>/CHANGELOG.md`, so two crates in one workspace resolve
+/// differently: `tokio` and `tokio-util` both live in `tokio-rs/tokio` and
+/// find `tokio/CHANGELOG.md` and `tokio-util/CHANGELOG.md`. Keying on
+/// `(owner, repo)` alone would serve one crate's changelog as the other's,
+/// and would also turn one crate's miss into a miss for every crate in the
+/// repository.
+#[derive(Debug, Default)]
+pub struct ChangelogProbes(Mutex<HashMap<(String, String, String), Probe>>);
+
+impl ChangelogProbes {
+    /// What was remembered for this crate, if anything is still fresh.
+    ///
+    /// The outer `Option` is "we have an answer"; the inner one is the
+    /// answer, where `None` means the repository has no changelog.
+    fn get(&self, key: &(String, String, String), ttl: Duration) -> Option<Option<String>> {
+        if ttl.is_zero() {
+            return None;
+        }
+        let mut entries = self.lock();
+        let probe = entries.get(key)?;
+        if probe.at.elapsed() >= ttl {
+            entries.remove(key);
+            return None;
+        }
+        Some(probe.path.clone())
+    }
+
+    /// Remember what a probe found, evicting stale entries if the map is
+    /// full.
+    fn insert(&self, key: (String, String, String), path: Option<String>, ttl: Duration) {
+        if ttl.is_zero() {
+            return;
+        }
+        let mut entries = self.lock();
+        if entries.len() >= PROBE_MAX_ENTRIES && !entries.contains_key(&key) {
+            entries.retain(|_, probe| probe.at.elapsed() < ttl);
+            if entries.len() >= PROBE_MAX_ENTRIES {
+                // Still full of fresh entries, so drop the oldest.
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, probe)| probe.at)
+                    .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        entries.insert(
+            key,
+            Probe {
+                path,
+                at: Instant::now(),
+            },
+        );
+    }
+
+    /// Take the lock, recovering from a poisoned one. This is a cache: a
+    /// thread that panicked mid-update leaves at most one stale entry,
+    /// whereas refusing the lock would fail every changelog lookup for the
+    /// life of the process.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String, String), Probe>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many crates are currently remembered. Tests only.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
 }
 
 /// Common changelog filenames to try, in order of preference.
@@ -62,17 +158,33 @@ impl CratesIoClient {
         // all three prefixes. See #175.
         let prefixes = [String::new(), format!("{name}/")];
 
+        // A crate with no changelog costs one request per filename per
+        // prefix, 16 in all, each paced by github_throttle, and it pays that
+        // on every call. Remembering where the file was (or that there was
+        // none) turns the repeat cost into one request or zero. See #207.
+        let key = (owner.clone(), repo.clone(), name.to_string());
+        if let Some(remembered) = self.changelog_probes.get(&key, self.changelog_probe_ttl) {
+            match remembered {
+                None => return Ok(ChangelogResult::NotFound),
+                Some(path) => {
+                    if let Some(content) = self.try_changelog(&owner, &repo, &path).await? {
+                        return Ok(ChangelogResult::Found {
+                            filename: path,
+                            content,
+                        });
+                    }
+                    // The file was renamed or removed. Fall through to a
+                    // full probe, which replaces what we remembered.
+                }
+            }
+        }
+
         for prefix in &prefixes {
             for filename in CHANGELOG_FILENAMES {
                 let path = format!("{prefix}{filename}");
-                let url = format!(
-                    "{}/{}/{}/HEAD/{}",
-                    self.github_raw_base_url, owner, repo, path
-                );
-                self.github_throttle.wait().await;
-                let resp = self.http.get(&url).send().await?;
-                if resp.status().is_success() {
-                    let content = read_changelog(resp, &path).await?;
+                if let Some(content) = self.try_changelog(&owner, &repo, &path).await? {
+                    self.changelog_probes
+                        .insert(key, Some(path.clone()), self.changelog_probe_ttl);
                     return Ok(ChangelogResult::Found {
                         // The matched path, so the caller can tell
                         // `CHANGELOG.md` from `tokio/CHANGELOG.md`.
@@ -83,7 +195,29 @@ impl CratesIoClient {
             }
         }
 
+        self.changelog_probes
+            .insert(key, None, self.changelog_probe_ttl);
         Ok(ChangelogResult::NotFound)
+    }
+
+    /// Fetch one candidate path, returning `None` if it is not there.
+    async fn try_changelog(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+    ) -> Result<Option<String>, Error> {
+        let url = format!(
+            "{}/{}/{}/HEAD/{}",
+            self.github_raw_base_url, owner, repo, path
+        );
+        self.github_throttle.wait().await;
+        let resp = self.http.get(&url).send().await?;
+        if resp.status().is_success() {
+            Ok(Some(read_changelog(resp, path).await?))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -428,5 +562,263 @@ mod tests {
         let github_requests = server.received_requests().await.unwrap().len() - 1;
         assert!(github_requests > 1);
         assert!(start.elapsed() >= interval * (github_requests as u32 - 1));
+    }
+
+    // ── Probe memory (#207) ────────────────────────────────────────────
+
+    fn probe_client(server: &MockServer) -> CratesIoClient {
+        CratesIoClient::with_base_url(
+            "test",
+            Duration::from_millis(0),
+            Duration::from_secs(5),
+            &server.uri(),
+        )
+        .unwrap()
+        .with_github_raw_url(&server.uri())
+    }
+
+    /// Requests that went to the raw-GitHub host, which is the cost #207 is
+    /// about. The crates.io lookup shares this mock server, so it has to be
+    /// filtered out.
+    async fn github_requests(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().starts_with("/owner/repo/HEAD/"))
+            .count()
+    }
+
+    async fn mount_crate(server: &MockServer, name: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/crates/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(crate_json(name, Some("https://github.com/owner/repo"))),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// The case in the issue: a crate with no changelog cost 16 requests on
+    /// every call, because nothing remembered the miss.
+    #[tokio::test]
+    async fn a_remembered_miss_costs_no_github_requests() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "mycrate").await;
+        let client = probe_client(&server);
+
+        assert!(matches!(
+            client.fetch_changelog("mycrate").await.unwrap(),
+            ChangelogResult::NotFound
+        ));
+        let after_first = github_requests(&server).await;
+        assert_eq!(
+            after_first, 16,
+            "8 filenames under 2 prefixes, which is the cost being removed"
+        );
+
+        assert!(matches!(
+            client.fetch_changelog("mycrate").await.unwrap(),
+            ChangelogResult::NotFound
+        ));
+        assert_eq!(
+            github_requests(&server).await,
+            after_first,
+            "a remembered miss must not probe again"
+        );
+    }
+
+    /// A hit under the crate subdirectory costs 9 requests cold and 1 warm.
+    #[tokio::test]
+    async fn a_remembered_hit_costs_one_github_request() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "mycrate").await;
+        Mock::given(method("GET"))
+            .and(path("/owner/repo/HEAD/mycrate/CHANGELOG.md"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("# Sub"))
+            .mount(&server)
+            .await;
+        let client = probe_client(&server);
+
+        client.fetch_changelog("mycrate").await.unwrap();
+        assert_eq!(
+            github_requests(&server).await,
+            9,
+            "8 root misses then the subdirectory hit"
+        );
+
+        match client.fetch_changelog("mycrate").await.unwrap() {
+            ChangelogResult::Found { filename, content } => {
+                assert_eq!(filename, "mycrate/CHANGELOG.md");
+                assert!(content.contains("# Sub"));
+            }
+            other => panic!("expected Found, got {}", result_name(&other)),
+        }
+        assert_eq!(
+            github_requests(&server).await,
+            10,
+            "the remembered path is fetched directly, so one request"
+        );
+    }
+
+    /// A changelog that was renamed or removed must not become a permanent
+    /// wrong answer: the direct fetch 404s and a full probe follows.
+    #[tokio::test]
+    async fn a_remembered_path_that_disappeared_triggers_a_fresh_probe() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "mycrate").await;
+        Mock::given(method("GET"))
+            .and(path("/owner/repo/HEAD/CHANGELOG.md"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("# Root"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let client = probe_client(&server);
+
+        assert!(matches!(
+            client.fetch_changelog("mycrate").await.unwrap(),
+            ChangelogResult::Found { .. }
+        ));
+
+        // Now the file is gone. The remembered path is tried once, misses,
+        // and the full probe runs: 1 + 16 more requests.
+        assert!(matches!(
+            client.fetch_changelog("mycrate").await.unwrap(),
+            ChangelogResult::NotFound
+        ));
+        assert_eq!(github_requests(&server).await, 1 + 1 + 16);
+
+        // And the miss is what is remembered now.
+        assert!(matches!(
+            client.fetch_changelog("mycrate").await.unwrap(),
+            ChangelogResult::NotFound
+        ));
+        assert_eq!(github_requests(&server).await, 18);
+    }
+
+    /// Two crates in one workspace resolve to different paths, so the crate
+    /// name has to be part of the key. Keying on `(owner, repo)` alone would
+    /// serve one crate's changelog as the other's.
+    #[tokio::test]
+    async fn two_crates_in_one_repository_are_remembered_separately() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "first").await;
+        mount_crate(&server, "second").await;
+        for name in ["first", "second"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/owner/repo/HEAD/{name}/CHANGELOG.md")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!("# {name}")))
+                .mount(&server)
+                .await;
+        }
+        let client = probe_client(&server);
+
+        for name in ["first", "second", "first", "second"] {
+            match client.fetch_changelog(name).await.unwrap() {
+                ChangelogResult::Found { filename, content } => {
+                    assert_eq!(filename, format!("{name}/CHANGELOG.md"));
+                    assert!(content.contains(name));
+                }
+                other => panic!("expected Found for {name}, got {}", result_name(&other)),
+            }
+        }
+        assert_eq!(client.changelog_probes.len(), 2);
+    }
+
+    /// A zero TTL turns the memory off, so the old behaviour is still
+    /// reachable and the tests above cannot be passing by accident.
+    #[tokio::test]
+    async fn a_zero_ttl_remembers_nothing() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "mycrate").await;
+        let client = probe_client(&server).with_changelog_probe_ttl(Duration::ZERO);
+
+        client.fetch_changelog("mycrate").await.unwrap();
+        client.fetch_changelog("mycrate").await.unwrap();
+
+        assert_eq!(
+            github_requests(&server).await,
+            32,
+            "with no memory, both calls pay the full 16"
+        );
+        assert_eq!(client.changelog_probes.len(), 0);
+    }
+
+    /// An expired entry is dropped rather than served.
+    #[tokio::test]
+    async fn an_expired_entry_is_not_served() {
+        let server = MockServer::start().await;
+        mount_crate(&server, "mycrate").await;
+        let client = probe_client(&server).with_changelog_probe_ttl(Duration::from_millis(50));
+
+        client.fetch_changelog("mycrate").await.unwrap();
+        assert_eq!(github_requests(&server).await, 16);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        client.fetch_changelog("mycrate").await.unwrap();
+        assert_eq!(
+            github_requests(&server).await,
+            32,
+            "a stale entry must be re-probed"
+        );
+    }
+
+    /// The map is bounded, so a flood of distinct crates cannot grow it
+    /// without end. Driven directly: reaching the cap through
+    /// `fetch_changelog` would cost over 16,000 requests.
+    #[test]
+    fn the_probe_map_is_bounded() {
+        let probes = ChangelogProbes::default();
+        let ttl = Duration::from_secs(3600);
+
+        for i in 0..PROBE_MAX_ENTRIES + 500 {
+            probes.insert(
+                ("owner".into(), "repo".into(), format!("crate{i}")),
+                None,
+                ttl,
+            );
+        }
+
+        assert_eq!(probes.len(), PROBE_MAX_ENTRIES);
+    }
+
+    /// Re-remembering a crate already in the map must not evict anything.
+    #[test]
+    fn refreshing_a_known_crate_evicts_nothing() {
+        let probes = ChangelogProbes::default();
+        let ttl = Duration::from_secs(3600);
+        for i in 0..PROBE_MAX_ENTRIES {
+            probes.insert(
+                ("owner".into(), "repo".into(), format!("crate{i}")),
+                None,
+                ttl,
+            );
+        }
+
+        let key = (
+            "owner".to_string(),
+            "repo".to_string(),
+            "crate0".to_string(),
+        );
+        probes.insert(key.clone(), Some("CHANGELOG.md".into()), ttl);
+
+        assert_eq!(probes.len(), PROBE_MAX_ENTRIES);
+        assert_eq!(
+            probes.get(&key, ttl),
+            Some(Some("CHANGELOG.md".to_string()))
+        );
+    }
+
+    /// Names a result for an assertion message.
+    fn result_name(result: &ChangelogResult) -> &'static str {
+        match result {
+            ChangelogResult::Found { .. } => "Found",
+            ChangelogResult::NoRepository => "NoRepository",
+            ChangelogResult::NotGitHub { .. } => "NotGitHub",
+            ChangelogResult::NotFound => "NotFound",
+        }
     }
 }

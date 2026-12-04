@@ -54,6 +54,15 @@ const MAX_TEXT_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 /// comes near it.
 const MAX_JSON_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Largest real crates.io JSON response measured, 2026-12-03: `syn`'s
+/// version list.
+const LARGEST_OBSERVED_JSON_BYTES: u64 = 590 * 1024;
+
+/// The cap must stay far above real traffic rather than near it. A change
+/// that tightens it toward what crates.io actually serves stops the build
+/// instead of starting to reject genuine responses in production.
+const _: () = assert!(MAX_JSON_RESPONSE_BYTES > LARGEST_OBSERVED_JSON_BYTES * 50);
+
 /// Largest page size crates.io serves. A larger `per_page` is clamped to it
 /// rather than sent, since crates.io rejects it.
 pub const MAX_PER_PAGE: u64 = 100;
@@ -179,6 +188,11 @@ pub struct CratesIoClient {
     throttle: Throttle,
     /// Paces raw GitHub requests made by `fetch_changelog`.
     pub(crate) github_throttle: Throttle,
+    /// Where each crate's changelog was last found, or that it had none, so
+    /// a repeat lookup does not re-probe every candidate filename (#207).
+    pub(crate) changelog_probes: changelog::ChangelogProbes,
+    /// How long a [`changelog_probes`](Self::changelog_probes) entry is kept.
+    pub(crate) changelog_probe_ttl: Duration,
     auth: Option<Auth>,
     max_retries: u32,
     initial_backoff: Duration,
@@ -207,6 +221,8 @@ impl CratesIoClient {
             github_raw_base_url: "https://raw.githubusercontent.com".to_string(),
             throttle: Throttle::new(rate_limit),
             github_throttle: Throttle::new(throttle::DEFAULT_GITHUB_RAW_INTERVAL),
+            changelog_probes: changelog::ChangelogProbes::default(),
+            changelog_probe_ttl: changelog::DEFAULT_PROBE_TTL,
             auth: None,
             max_retries: 3,
             initial_backoff: Duration::from_millis(500),
@@ -232,6 +248,16 @@ impl CratesIoClient {
     /// Override the base URL used for raw GitHub content (for testing).
     pub fn with_github_raw_url(mut self, url: &str) -> Self {
         self.github_raw_base_url = url.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Set how long a resolved changelog location is remembered (default
+    /// [`DEFAULT_PROBE_TTL`](changelog::DEFAULT_PROBE_TTL)). Zero remembers
+    /// nothing.
+    ///
+    /// Returns `self` for builder-style chaining.
+    pub fn with_changelog_probe_ttl(mut self, ttl: Duration) -> Self {
+        self.changelog_probe_ttl = ttl;
         self
     }
 
